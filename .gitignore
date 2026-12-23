@@ -1,0 +1,47 @@
+node_modules/
+.next/
+.env
+backend/.venv/
+backend/.venv-repair/
+backend/__pycache__/
+backend/uploads/
+backend/data/
+jobpilot.db
+backend/jobpilot.db
+.jobpilot-processes
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node
+node_modules/
+.next/
+out/
+dist/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Databases and user data
+*.db
+*.sqlite
+*.sqlite3
+uploads/
+user_data/
+backups/
+
+# Logs
+*.log
+logs/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
