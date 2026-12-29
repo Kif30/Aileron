@@ -1,0 +1,111 @@
+"""Default candidate job preferences and target configuration."""
+
+from __future__ import annotations
+
+DEFAULT_PREFERENCES: dict = {
+    "job_mode": "all",
+    "selected_resume_id": None,
+    "roles": [
+        "AI/ML Engineer",
+        "Machine Learning Engineer",
+        "Junior Data Scientist",
+        "Data Analyst",
+        "Python Developer",
+        "Python Backend Developer",
+        "Software Engineer",
+        "Generative AI Engineer",
+        "AI Engineer",
+        "Machine Learning Intern",
+        "Data Science Intern",
+    ],
+    "technical_roles": [
+        "AI Engineer",
+        "Machine Learning Engineer",
+        "Data Scientist",
+        "Data Analyst",
+        "Python Developer",
+        "Backend Developer",
+        "Full Stack Developer",
+        "Software Engineer",
+        "Generative AI Engineer",
+        "MLOps Engineer",
+        "Cloud Engineer",
+        "DevOps Engineer",
+        "QA Engineer",
+        "Technical Support Engineer",
+        "Software Engineering Intern",
+        "Data Science Intern",
+    ],
+    "non_technical_roles": [
+        "Business Analyst",
+        "Business Development Associate",
+        "Operations Analyst",
+        "Management Trainee",
+        "Project Coordinator",
+        "Product Analyst",
+        "HR Associate",
+        "Talent Acquisition Associate",
+        "Customer Success Associate",
+        "Client Relationship Executive",
+        "Sales Associate",
+        "Marketing Associate",
+        "Digital Marketing Executive",
+        "Process Associate",
+        "Research Associate",
+        "Technical Recruiter",
+    ],
+    "locations": [
+        "Bengaluru, India",
+        "Remote - India",
+    ],
+    "experience": [
+        "Freshers",
+        "Graduate roles",
+        "Entry-level",
+        "0–2 years",
+        "Internships",
+    ],
+    "work_modes": [
+        "Work from office",
+        "Hybrid",
+        "Remote",
+    ],
+    "scan_frequency": "daily",
+}
+
+ROLE_KEYWORDS: dict[str, list[str]] = {
+    "ai/ml engineer": ["ai/ml", "ai ml", "machine learning engineer", "ml engineer", "ai engineer"],
+    "machine learning engineer": ["machine learning", "ml engineer", "mle", "deep learning"],
+    "junior data scientist": ["data scientist", "data science", "junior data"],
+    "data analyst": ["data analyst", "analytics engineer", "business analyst", "bi analyst"],
+    "python developer": ["python developer", "python engineer", "python"],
+    "python backend developer": ["backend developer", "backend engineer", "python backend", "fastapi", "django", "flask"],
+    "software engineer": ["software engineer", "software developer", "sde", "swe"],
+    "generative ai engineer": ["generative ai", "genai", "gen ai", "llm engineer", "llm"],
+    "ai engineer": ["ai engineer", "applied ai", "artificial intelligence"],
+    "machine learning intern": ["machine learning intern", "ml intern", "ai intern"],
+    "data science intern": ["data science intern", "data analyst intern", "analytics intern"],
+}
+
+KNOWN_SKILLS: list[str] = [
+    "python", "sql", "machine learning", "deep learning", "pytorch", "tensorflow",
+    "pandas", "numpy", "scikit-learn", "sklearn", "keras", "nlp",
+    "natural language processing", "computer vision", "generative ai", "llm",
+    "langchain", "langgraph", "rag", "hugging face", "transformers", "openai",
+    "fastapi", "django", "flask", "rest api", "graphql", "postgresql", "mysql",
+    "mongodb", "redis", "sqlite", "docker", "kubernetes", "git", "linux",
+    "aws", "gcp", "azure", "spark", "pyspark", "airflow", "kafka", "dbt",
+    "tableau", "power bi", "excel", "statistics", "probability", "data analysis",
+    "data visualization", "matplotlib", "seaborn", "feature engineering",
+    "mlops", "mlflow", "java", "javascript", "typescript", "react", "node.js",
+    "c++", "go", "rust", "html", "css", "tailwind", "ci/cd", "pytest",
+    "vector database", "chromadb", "pinecone", "faiss", "embeddings",
+    "prompt engineering", "fine-tuning", "xgboost", "lightgbm",
+]
+
+EDUCATION_TERMS: list[str] = [
+    "b.tech", "btech", "b.e.", "bachelor", "b.s.", "bsc", "b.sc",
+    "m.tech", "mtech", "master", "m.s.", "msc", "m.sc", "mca", "bca",
+    "phd", "ph.d", "computer science", "data science", "engineering",
+    "mathematics", "statistics", "information technology",
+]
