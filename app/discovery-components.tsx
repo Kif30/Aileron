@@ -431,7 +431,8 @@ export function DiscoverJobs({
           <div className="pt-3 border-t border-[#F4F1ED]/10 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs">
             <select className="filter-select w-full" value={location} onChange={(e) => setLocation(e.target.value)}>
               <option value="">Any location</option>
-              <option value="bengaluru">Bengaluru</option>
+              <option value="bengaluru">Bengaluru (all localities)</option>
+              <option value="bengaluru_or_remote">Bengaluru + Remote India</option>
               <option value="tumakuru">Tumakuru</option>
               <option value="remote_india">Remote India</option>
               <option value="remote_worldwide">Remote Worldwide</option>
@@ -439,8 +440,11 @@ export function DiscoverJobs({
             </select>
             <select className="filter-select w-full" value={expFilter} onChange={(e) => setExpFilter(e.target.value)}>
               <option value="">Any experience</option>
-              <option value="fresher">Fresher / Entry</option>
-              <option value="explicitly_fresher_friendly">Explicitly fresher</option>
+              <option value="fresher">Fresher / Entry (all)</option>
+              <option value="explicit_fresher">Explicit fresher eligible</option>
+              <option value="entry_0_2">Entry-level, 0–2 years</option>
+              <option value="internship_trainee">Internship / trainee</option>
+              <option value="explicitly_fresher_friendly">Explicitly fresher (strict)</option>
               <option value="internship">Internship</option>
               <option value="graduate_programme">Graduate programme</option>
               <option value="0_1_years">0–1 years</option>
@@ -618,11 +622,15 @@ export function DiscoverJobs({
                       <span className={`job-tag ${j.job_category === 'non_technical' ? '!border-[#E44747]/30 !text-[#F4B0AE]' : '!border-[#E44747]/30 !text-[#F4B0AE]'}`}>
                         {j.job_category === 'non_technical' ? 'Non-Tech' : 'Technical'}
                       </span>
-                      {j.is_fresher_friendly && (
-                        <span className="job-tag !border-[#F06B68]/30 !text-[#F4B0AE]">
-                          {formatFresherLabel(j.fresher_category)}
+                      {j.is_fresher_friendly ? (
+                        <span className="job-tag !border-[#E44747]/40 !bg-[#E44747]/15 !text-[#F4F1ED]">
+                          {j.experience_bucket_label || formatFresherLabel(j.fresher_category)}
                         </span>
-                      )}
+                      ) : j.fresher_category === 'experience_unclear' ? (
+                        <span className="job-tag !border-[#858083]/45 !text-[#B9B2AF]">
+                          Experience unclear
+                        </span>
+                      ) : null}
                       {j.remote_eligibility && j.remote_eligibility !== 'eligibility_unclear' && (
                         <span className={`job-tag ${j.remote_eligibility === 'country_restricted' ? '!border-[#E44747]/30 !text-[#F06B68]' : ''}`}>
                           {j.remote_eligibility.replaceAll('_', ' ')}

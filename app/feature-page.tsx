@@ -22,6 +22,7 @@ import AtsOptimizer from './ats-optimizer';
 import SavedJobsView from '@/features/saved/SavedJobsView';
 import AgentView from '@/features/agent/agent-view';
 import DiscoverySourcesView from '@/features/discovery/sources-view';
+import DiagnosticsView from '@/features/discovery/DiagnosticsView';
 import BengaluruCoverage from '@/features/companies/BengaluruCoverage';
 import { API_BASE as API } from '@/lib/api/client';
 
@@ -105,6 +106,12 @@ const CHAPTER_META: Record<string, { index: string; title: string; subtitle: str
     title: 'AI Match Explorer',
     subtitle: 'Transparent fit breakdowns with technical, role, location, and fresher eligibility checks.',
     env: 'env-discover',
+  },
+  'Discovery Diagnostics': {
+    index: 'DIAGNOSTICS',
+    title: 'Discovery Diagnostics',
+    subtitle: 'Full pipeline funnel, rejection breakdown by reason, source health, and Bengaluru fresher coverage.',
+    env: 'env-companies',
   },
   'Discovery Sources': {
     index: 'SOURCES',
@@ -218,7 +225,7 @@ export default function FeaturePage({
     setLoading(true);
     try {
       const qs = `?mode=${encodeURIComponent(jobMode)}${selectedResumeId ? `&resume_id=${selectedResumeId}` : ''}`;
-      if (['Discover jobs', 'Saved Jobs', 'Resume Library', 'ATS Optimizer', 'AI Agent', 'Discovery Sources'].includes(name)) {
+      if (['Discover jobs', 'Saved Jobs', 'Resume Library', 'ATS Optimizer', 'AI Agent', 'Discovery Sources', 'Discovery Diagnostics'].includes(name)) {
         if (name === 'Saved Jobs') await onRefreshApps?.();
         setLoading(false);
         return;
@@ -323,11 +330,16 @@ export default function FeaturePage({
               </button>
             )}
             {name === 'Discover jobs' && onNavigate && (
-              <button type="button" onClick={() => onNavigate('Discovery Sources')} className="jp-button secondary !min-h-[34px]">
-                Sources &amp; GPU
-              </button>
+              <>
+                <button type="button" onClick={() => onNavigate('Discovery Diagnostics')} className="jp-button secondary !min-h-[34px]">
+                  Diagnostics
+                </button>
+                <button type="button" onClick={() => onNavigate('Discovery Sources')} className="jp-button secondary !min-h-[34px]">
+                  Sources &amp; GPU
+                </button>
+              </>
             )}
-            {!['Discover jobs', 'Saved Jobs', 'Resume Library', 'ATS Optimizer', 'AI Agent', 'Discovery Sources'].includes(name) && (
+            {!['Discover jobs', 'Saved Jobs', 'Resume Library', 'ATS Optimizer', 'AI Agent', 'Discovery Sources', 'Discovery Diagnostics'].includes(name) && (
               <button type="button" disabled={busy} onClick={load} className="jp-button secondary !min-h-[34px]">
                 <RefreshCw size={13} className={busy ? 'animate-spin' : ''} /> Refresh
               </button>
@@ -382,6 +394,8 @@ export default function FeaturePage({
         {name === 'ATS Optimizer' && (
           <AtsOptimizer initialJobId={initialAtsJobId} onToast={onToast} onNavigate={onNavigate} />
         )}
+
+        {name === 'Discovery Diagnostics' && <DiagnosticsView onToast={onToast} />}
 
         {name === 'Discovery Sources' && <DiscoverySourcesView onToast={onToast} />}
 

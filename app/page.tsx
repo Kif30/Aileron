@@ -95,6 +95,7 @@ const SIDEBAR_GROUPS: {
     caption: 'TOOLS',
     items: [
       { id: 'AI Agent', label: 'AI Agent', icon: Bot },
+      { id: 'Discovery Diagnostics', label: 'Diagnostics', icon: Activity },
       { id: 'Notifications', label: 'Notifications', icon: Bell },
       { id: 'Settings', label: 'Settings', icon: Settings },
     ],
@@ -109,6 +110,7 @@ const QUICK_TOOLS: {
     group: 'Intelligence & Sources',
     items: [
       { id: 'AI matches', label: 'Match Explorer', desc: 'Score breakdowns & skill gaps', icon: Target },
+      { id: 'Discovery Diagnostics', label: 'Discovery Diagnostics', desc: 'Pipeline funnel & rejection audit', icon: Activity },
       { id: 'Discovery Sources', label: 'Discovery Sources', desc: 'ATS boards, portals & GPU health', icon: Globe },
       { id: 'ATS Optimizer', label: 'ATS Optimizer', desc: 'Saved-job-only keyword guard', icon: ShieldCheck },
     ],
