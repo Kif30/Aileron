@@ -10,10 +10,12 @@ from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 
+from app.applied_guard import build_applied_index, is_job_suppressed
 from app.ats_optimizer import build_ats_optimization
 from app.classification import classify_job
 from app.db import (
     ATSOptimization,
+    Application,
     Candidate,
     Job,
     Resume,
@@ -334,13 +336,16 @@ def recalculate_for_resume(resume_id: int, mode: str | None = None):
 
 
 @router.get("/resumes/{resume_id}/jobs")
-def get_jobs_for_resume(resume_id: int, mode: str = "all", limit: int = 120):
+def get_jobs_for_resume(resume_id: int, mode: str = "all", limit: int = 120, exclude_applied: bool = True):
     with Session() as db:
         r = db.get(Resume, resume_id)
         if not r:
             raise HTTPException(404, "Resume not found")
         prefs = _prefs(db)
         jobs = db.scalars(select(Job).where(Job.active.is_(True))).all()
+        if exclude_applied:
+            applied_idx = build_applied_index(db)
+            jobs = [j for j in jobs if not is_job_suppressed(j, applied_idx)[0]]
         if mode in ("technical", "non_technical"):
             jobs = [j for j in jobs if (j.job_category or classify_job(j.title, j.description)) == mode]
         items = [
@@ -445,17 +450,27 @@ def analyze_ats(payload: dict[str, Any]):
             resume_obj = resume
             rid = resume.id
 
-        if job_id:
-            job = db.get(Job, int(job_id))
-            if not job:
-                raise HTTPException(404, "Job not found")
-            j_title, j_company, j_desc = job.title, job.company, job.description
-            jid = job.id
-        else:
-            if not custom_desc:
-                raise HTTPException(422, "Select a job or paste a job description to analyze.")
-            j_title, j_company, j_desc = custom_title or "Target Role", custom_company, custom_desc
-            jid = None
+        if not job_id:
+            raise HTTPException(
+                400,
+                "ATS optimization requires a saved job. Save a job using the heart icon first, then launch optimization from Saved Jobs.",
+            )
+        saved_app = db.scalar(
+            select(Application).where(
+                Application.job_id == int(job_id),
+                Application.status == "saved",
+            )
+        )
+        if not saved_app:
+            raise HTTPException(
+                400,
+                "This job is not currently in Saved Jobs. Save it first to run ATS keyword optimization.",
+            )
+        job = db.get(Job, int(job_id))
+        if not job:
+            raise HTTPException(404, "Job not found")
+        j_title, j_company, j_desc = job.title, job.company, job.description
+        jid = job.id
 
         result = build_ats_optimization(resume_obj, j_title, j_company, j_desc)
         opt = ATSOptimization(

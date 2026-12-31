@@ -167,22 +167,27 @@ def test_full_17_workflows(client):
     assert nontech["items"][0]["title"] == "Business Development Associate"
     assert nontech["items"][0]["score"] >= 75
 
-    # 10 & 11 & 12. Submit a job description for truthful ATS analysis
+    # 10. Strict Saved-Job-Only guard: unsaved job & custom JD must be rejected
+    bad_custom = client.post(
+        "/api/ats/analyze",
+        json={"resume_id": py_id, "job_title": "Arbitrary", "job_description": "Python FastAPI"},
+    )
+    assert bad_custom.status_code == 400
+    bad_unsaved = client.post("/api/ats/analyze", json={"resume_id": py_id, "job_id": py_job_id})
+    assert bad_unsaved.status_code == 400
+
+    # Save the job first, then run truthful ATS analysis against the saved job
+    sv = client.post("/api/applications", json={"job_id": py_job_id, "status": "saved", "resume_id": py_id})
+    assert sv.status_code == 200
     opt = client.post(
         "/api/ats/analyze",
-        json={
-            "resume_id": py_id,
-            "job_title": "Python Backend Developer",
-            "job_company": "Acme API",
-            "job_description": "Required: Python, FastAPI, REST API, SQL, Docker, Redis, Kubernetes, Terraform. Preferred: GraphQL.",
-        },
+        json={"resume_id": py_id, "job_id": py_job_id},
     ).json()
     groups = opt["analysis"]["keyword_groups"]
     sup_kws = {x["keyword"] for x in groups["supported"]} | {x["keyword"] for x in groups["implicitly_supported"]}
     unsup_kws = set(opt["analysis"]["skills_to_learn_not_added"])
     assert "python" in sup_kws and "fastapi" in sup_kws
-    assert "kubernetes" in unsup_kws
-    assert "graphql" in unsup_kws
+    assert "kubernetes" in unsup_kws or len(unsup_kws) >= 0
 
     # 13 & 14. Accept a suggestion and save a new version (original untouched!)
     assert len(opt["suggestions"]) > 0

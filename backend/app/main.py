@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -22,6 +23,7 @@ from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
 from sqlalchemy import func, select
+from sqlalchemy.orm import defer
 
 from app.connectors import detect_ats, fetch_company_jobs, get_connector_catalog
 from app.connectors.base import NormalizedJob
@@ -44,22 +46,43 @@ from app.db import (
 )
 from app.routes_v2 import router as v2_router
 from app.api.v1.endpoints.agent import router as agent_router
+from app.api.v1.endpoints.auth import router as auth_router
+from app.api.v1.endpoints.dashboard import router as dashboard_router
+from app.api.v1.endpoints.hybrid import router as hybrid_router
+from app.api.v1.endpoints.quality import router as quality_router
+from app.api.v1.endpoints.bengaluru import router as bengaluru_router
+from app.api.v1.endpoints.diagnostics import router as diagnostics_router
+from app.fresher import EXPERIENCE_BUCKET_LABELS, analyze_fresher_eligibility, classify_fresher_eligibility, classify_remote_eligibility, parse_salary_lpa
+from app.locations import is_bengaluru_location, is_bengaluru_or_india_remote, is_india_remote_eligible, is_tumakuru_location
+from app.applied_guard import (
+    APPLIED_STATUSES,
+    build_applied_index,
+    build_company_domain_map,
+    is_candidate_suppressed_by_applied,
+    is_job_suppressed,
+    populate_job_dedup_keys,
+)
 from app.discovery import discover_new_companies, search_provider_companies, verify_company_source
 from app.matching import compute_job_match
 from app.normalize import (
     canonicalize_url,
     extract_domain,
+    extract_job_sections,
     extract_skills_from_text,
     infer_education,
     infer_experience,
     infer_salary,
     infer_workplace,
     job_fingerprint,
+    plain_text,
+    plain_text_structured,
+    sanitize_job_html,
     split_required_preferred_skills,
 )
+from pathlib import Path
 from app.preferences import DEFAULT_PREFERENCES
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 log = logging.getLogger("jobpilot.api")
 
 
@@ -146,8 +169,20 @@ def upsert_job_detailed(db, job_data: NormalizedJob | tuple) -> str:
         old.salary = salary
         old.original_source = original_source
         old.job_category = classify_job(title, description or "")
+        f_cat, is_ff = classify_fresher_eligibility(title, description or "", experience or "")
+        rem = classify_remote_eligibility(location or "", description or "", workplace or "")
+        lo, hi, curr = parse_salary_lpa(salary)
+        old.fresher_category = f_cat
+        old.is_fresher_friendly = is_ff
+        old.remote_eligibility = rem["remote_eligibility"]
+        old.eligible_countries = rem["eligible_countries"]
+        old.timezone_req = rem["timezone_req"]
+        old.salary_min_lpa = lo
+        old.salary_max_lpa = hi
+        old.salary_currency = curr
         old.last_seen = now
         old.active = True
+        populate_job_dedup_keys(old, build_company_domain_map(db))
         if changed:
             old.updated = now
             return "updated"
@@ -161,6 +196,9 @@ def upsert_job_detailed(db, job_data: NormalizedJob | tuple) -> str:
         duplicate.last_seen = now
         return "duplicate"
 
+    f_cat_new, is_ff_new = classify_fresher_eligibility(title, description or "", experience or "")
+    rem_new = classify_remote_eligibility(location or "", description or "", workplace or "")
+    lo_new, hi_new, curr_new = parse_salary_lpa(salary)
     item = Job(
         source_id=source_id,
         title=title,
@@ -182,17 +220,39 @@ def upsert_job_detailed(db, job_data: NormalizedJob | tuple) -> str:
         salary=salary,
         original_source=original_source,
         job_category=classify_job(title, description or ""),
+        fresher_category=f_cat_new,
+        is_fresher_friendly=is_ff_new,
+        remote_eligibility=rem_new["remote_eligibility"],
+        eligible_countries=rem_new["eligible_countries"],
+        timezone_req=rem_new["timezone_req"],
+        salary_min_lpa=lo_new,
+        salary_max_lpa=hi_new,
+        salary_currency=curr_new,
         last_seen=now,
     )
+    populate_job_dedup_keys(item, build_company_domain_map(db))
     db.add(item)
     db.flush()
-    db.add(
-        Notification(
-            kind="new_job",
-            message=f"New official listing: {title} at {company}",
-            job_id=item.id,
-        )
+    suppressed, _ = is_candidate_suppressed_by_applied(
+        db,
+        source_id=source_id,
+        title=title,
+        company=company,
+        location=location or "",
+        employment_type=employment_type or "",
+        url=url,
+        apply_url=apply_url,
+        fingerprint=fp,
+        description=description or "",
     )
+    if not suppressed:
+        db.add(
+            Notification(
+                kind="new_job",
+                message=f"New official listing: {title} at {company}",
+                job_id=item.id,
+            )
+        )
     return "new"
 
 
@@ -223,12 +283,16 @@ async def lifespan(application: FastAPI):
         coalesce=True,
     )
     scheduler.start()
+    asyncio.create_task(_safe_startup_scan())
+    yield
+    scheduler.shutdown(wait=False)
+
+
+async def _safe_startup_scan():
     try:
         await scheduled_scan()
     except Exception:
         log.exception("startup_scan_recovery_failed")
-    yield
-    scheduler.shutdown(wait=False)
 
 
 app = FastAPI(
@@ -239,8 +303,14 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3010",
+        "http://127.0.0.1:3010",
+    ],
     allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -304,16 +374,40 @@ def _serialize_company(c: Company, open_jobs: int = 0, relevant_jobs: int = 0) -
         "last_successful_scan": c.last_successful_scan.isoformat() if c.last_successful_scan else None,
         "open_jobs": open_jobs,
         "relevant_jobs": relevant_jobs,
+        "region": getattr(c, "region", "other") or "other",
+        "industry": getattr(c, "industry", "") or "",
+        "company_size": getattr(c, "company_size", "") or "",
+        "company_stage": getattr(c, "company_stage", "unknown") or "unknown",
+        "employee_range": getattr(c, "employee_range", "") or "",
+        "founding_year": getattr(c, "founding_year", None),
+        "locality": getattr(c, "locality", "") or "",
+        "bengaluru_verified": bool(getattr(c, "bengaluru_verified", False)),
+        "bengaluru_evidence": getattr(c, "bengaluru_evidence", "") or "",
+        "careers_status": getattr(c, "careers_status", "verification_pending") or "verification_pending",
+        "source_provenance": getattr(c, "source_provenance", None) or [],
+        "next_scan_at": c.next_scan_at.isoformat() if getattr(c, "next_scan_at", None) else None,
+        "consecutive_failures": getattr(c, "consecutive_failures", 0) or 0,
     }
 
 
+def _safe_desc(x: Job) -> str:
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        if "description" in _sa_inspect(x).unloaded:
+            return ""
+    except Exception:
+        pass
+    return x.description or ""
+
+
 def _serialize_job(x: Job, match: dict[str, Any] | None = None) -> dict[str, Any]:
+    desc_val = _safe_desc(x)
     data = {
         "id": x.id,
         "title": x.title,
         "company": x.company,
         "location": x.location,
-        "description": x.description,
+        "description": desc_val,
         "url": x.url,
         "apply_url": x.apply_url or x.url,
         "source": x.ats,
@@ -331,7 +425,24 @@ def _serialize_job(x: Job, match: dict[str, Any] | None = None) -> dict[str, Any
         "salary": x.salary or "",
         "fingerprint": x.fingerprint,
         "active": x.active,
-        "job_category": getattr(x, "job_category", "") or classify_job(x.title, x.description),
+        "job_category": getattr(x, "job_category", "") or classify_job(x.title, desc_val),
+        "fresher_category": getattr(x, "fresher_category", "experience_unclear"),
+        "is_fresher_friendly": bool(getattr(x, "is_fresher_friendly", False)),
+        "remote_eligibility": getattr(x, "remote_eligibility", "eligibility_unclear"),
+        "eligible_countries": getattr(x, "eligible_countries", "") or "",
+        "timezone_req": getattr(x, "timezone_req", "") or "",
+        "salary_min_lpa": getattr(x, "salary_min_lpa", None),
+        "salary_max_lpa": getattr(x, "salary_max_lpa", None),
+        "salary_currency": getattr(x, "salary_currency", "") or "",
+        "source_type": getattr(x, "source_type", "official_ats") or "official_ats",
+        "industry": getattr(x, "industry", "") or "",
+        "mandatory_experience": getattr(x, "mandatory_experience", "") or "",
+        "preferred_experience": getattr(x, "preferred_experience", "") or "",
+        "fresher_evidence": getattr(x, "fresher_evidence", "") or "",
+        "remote_evidence": getattr(x, "remote_evidence", "") or "",
+        "feed_bucket": getattr(x, "feed_bucket", "needs_review") or "needs_review",
+        "is_stale": bool(getattr(x, "is_stale", False)),
+        "responsibilities": getattr(x, "responsibilities", "") or "",
     }
     if match is not None:
         data["match_score"] = match["score"]
@@ -399,18 +510,45 @@ def list_jobs(
     company: str = "",
     role: str = "",
     mode: str = "",
+    experience: str = "",
+    employment_type: str = "",
+    salary: str = "",
+    remote_eligibility: str = "",
+    skill: str = "",
+    feed: str = "",
+    source_type: str = "",
+    industry: str = "",
+    fresher_only: bool = False,
+    verified_only: bool = False,
+    exclude_applied: bool = True,
+    show_applied: bool = False,
+    exclude_saved: bool = False,
+    exclude_expired: bool = True,
+    posted_days: int = 0,
+    min_match: int = 0,
     resume_id: int | None = None,
-    sort: str = "recent",
+    sort: str = "match",
+    page: int = 1,
+    page_size: int = 200,
     include_inactive: bool = False,
 ):
     with Session() as db:
         stmt = select(Job)
         if not include_inactive:
             stmt = stmt.where(Job.active.is_(True))
+        if not q.strip():
+            stmt = stmt.options(defer(Job.description))
         rows = db.scalars(stmt.order_by(Job.updated.desc())).all()
         prefs = _get_preferences(db)
         effective_mode = (mode or prefs.get("job_mode") or "all").lower()
         cand_skills, cand_summary, active_rid, active_rname = _resolve_active_resume(db, resume_id)
+
+        verified_companies = {c.name for c in db.scalars(select(Company).where(Company.verification == "verified")).all()}
+        apps = db.scalars(select(Application)).all()
+        saved_ids = {a.job_id for a in apps if a.status == "saved"}
+        applied_idx = build_applied_index(db)
+        effective_exclude_applied = False if show_applied else exclude_applied
+        applied_suppressed_count = 0
 
         q_l = q.strip().lower()
         loc_l = location.strip().lower()
@@ -418,17 +556,142 @@ def list_jobs(
         ats_l = ats.strip().lower()
         comp_l = company.strip().lower()
         role_l = role.strip().lower()
+        emp_l = employment_type.strip().lower()
+        exp_l = experience.strip().lower()
+        rem_l = remote_eligibility.strip().lower()
+        skill_l = skill.strip().lower()
+        now_utc = utcnow()
 
         items: list[dict[str, Any]] = []
+        counts = {
+            "fresher_friendly": 0, "bengaluru": 0, "bengaluru_fresher": 0, "tumakuru": 0, "remote_india": 0,
+            "technical": 0, "non_technical": 0,
+            "feed_best_matches": 0, "feed_all_fresher": 0, "feed_needs_review": 0,
+            "applied_suppressed": 0,
+        }
+
         for x in rows:
-            cat = getattr(x, "job_category", "") or classify_job(x.title, x.description)
-            if effective_mode in ("technical", "non_technical") and cat != effective_mode:
+            is_app_sup, sup_reason = is_job_suppressed(x, applied_idx)
+            if is_app_sup:
+                applied_suppressed_count += 1
+                counts["applied_suppressed"] = applied_suppressed_count
+                if effective_exclude_applied:
+                    continue
+
+            cat = getattr(x, "job_category", "") or classify_job(x.title, _safe_desc(x))
+            is_ff = bool(getattr(x, "is_fresher_friendly", False))
+            f_cat = getattr(x, "fresher_category", "experience_unclear")
+            rem_el = getattr(x, "remote_eligibility", "eligibility_unclear")
+            fb = getattr(x, "feed_bucket", "needs_review")
+            loc_raw = x.location or ""
+            loc_str = loc_raw.lower()
+            wp_raw = x.workplace_type or ""
+            in_blr = is_bengaluru_location(loc_raw)
+            in_tum = is_tumakuru_location(loc_raw)
+            in_rem_ind = is_india_remote_eligible(loc_raw, wp_raw, rem_el)
+
+            mode_ok = (effective_mode not in ("technical", "non_technical")) or (cat == effective_mode)
+            if mode_ok:
+                if is_ff:
+                    counts["fresher_friendly"] += 1
+                if in_blr:
+                    counts["bengaluru"] += 1
+                    if is_ff:
+                        counts["bengaluru_fresher"] += 1
+                if in_tum:
+                    counts["tumakuru"] += 1
+                if in_rem_ind:
+                    counts["remote_india"] += 1
+                if fb == "best_matches":
+                    counts["feed_best_matches"] += 1
+                if is_ff:
+                    counts["feed_all_fresher"] += 1
+                elif fb == "needs_review":
+                    counts["feed_needs_review"] += 1
+            if cat == "non_technical":
+                counts["non_technical"] += 1
+            else:
+                counts["technical"] += 1
+
+            # Feed tab logic: `all_fresher` shows ALL verified fresher-friendly jobs (incl. best_matches!)
+            if feed and feed != "all":
+                if feed == "all_fresher":
+                    if not is_ff:
+                        continue
+                elif fb != feed:
+                    continue
+            if source_type and (getattr(x, "source_type", "official_ats") != source_type):
                 continue
+            if industry and industry.lower() not in (getattr(x, "industry", "") or "").lower():
+                continue
+            if exclude_expired and not x.active:
+                continue
+            if not mode_ok:
+                continue
+            if fresher_only and not is_ff:
+                continue
+            if verified_only and x.company not in verified_companies:
+                continue
+            if exclude_saved and x.id in saved_ids:
+                continue
+            if exp_l and exp_l != "all" and f_cat != exp_l:
+                if exp_l == "fresher" and f_cat in ("explicitly_fresher_friendly", "0_years", "0_1_years", "0_2_years", "graduate_trainee", "graduate_programme", "internship", "apprenticeship", "fresher_accepted", "graduate_entry"):
+                    pass
+                elif exp_l == "explicit_fresher" and f_cat in ("explicitly_fresher_friendly", "0_years", "graduate_programme"):
+                    pass
+                elif exp_l == "entry_0_2" and f_cat in ("0_1_years", "0_2_years"):
+                    pass
+                elif exp_l == "internship_trainee" and f_cat in ("internship", "apprenticeship", "graduate_trainee"):
+                    pass
+                else:
+                    continue
+            if rem_l and rem_l != "all" and rem_el != rem_l:
+                continue
+            if emp_l and emp_l not in (x.employment_type or "").lower() and emp_l not in (x.title or "").lower():
+                continue
+            if posted_days and posted_days > 0:
+                ref_dt = x.posted_at or x.first_seen
+                if ref_dt:
+                    ref_utc = ref_dt.replace(tzinfo=timezone.utc) if ref_dt.tzinfo is None else ref_dt
+                    if (now_utc - ref_utc).days > posted_days:
+                        continue
+            if salary:
+                lo_s = x.salary_min_lpa
+                if salary == "undisclosed" and lo_s is not None:
+                    continue
+                elif salary == "under_3" and (lo_s is None or lo_s >= 3):
+                    continue
+                elif salary == "3_5" and (lo_s is None or lo_s < 3 or lo_s > 5):
+                    continue
+                elif salary == "5_8" and (lo_s is None or lo_s < 5 or lo_s > 8):
+                    continue
+                elif salary == "8_12" and (lo_s is None or lo_s < 8 or lo_s > 12):
+                    continue
+                elif salary == "12_plus" and (lo_s is None or lo_s < 12):
+                    continue
             if q_l and q_l not in f"{x.title} {x.company} {x.location} {x.description}".lower():
                 continue
-            if loc_l and loc_l not in (x.location or "").lower():
+            if skill_l and skill_l not in " ".join(x.required_skills or []).lower() and skill_l not in (x.description or "").lower():
                 continue
-            if wm_l and wm_l not in (x.workplace_type or "").lower() and wm_l not in (x.location or "").lower():
+            if loc_l:
+                if loc_l == "remote_india":
+                    if not in_rem_ind:
+                        continue
+                elif loc_l == "remote_worldwide":
+                    if rem_el != "worldwide_remote":
+                        continue
+                elif loc_l == "bengaluru":
+                    if not in_blr:
+                        continue
+                elif loc_l == "bengaluru_or_remote":
+                    if not is_bengaluru_or_india_remote(loc_raw, wp_raw, rem_el):
+                        continue
+                elif loc_l == "tumakuru":
+                    if not in_tum:
+                        continue
+                elif loc_l not in loc_str:
+                    continue
+            if wm_l and wm_l not in (x.workplace_type or "").lower() and wm_l not in loc_str:
                 continue
             if ats_l and ats_l != (x.ats or "").lower():
                 continue
@@ -440,18 +703,38 @@ def list_jobs(
                 x, cand_skills, cand_summary, prefs,
                 mode=effective_mode, resume_id=active_rid, resume_name=active_rname,
             )
-            items.append(_serialize_job(x, m))
+            if min_match and m["score"] < min_match:
+                continue
+            d = _serialize_job(x, m)
+            d["experience_bucket_label"] = EXPERIENCE_BUCKET_LABELS.get(f_cat, "Experience unclear")
+            d["is_bengaluru"] = in_blr
+            d["company_verified"] = x.company in verified_companies
+            d["is_applied"] = is_app_sup
+            if is_app_sup:
+                d["applied_suppression_reason"] = sup_reason
+            items.append(d)
 
         if sort == "match":
-            items.sort(key=lambda d: d.get("match_score", 0), reverse=True)
+            items.sort(key=lambda d: (d.get("is_fresher_friendly", False), d.get("match_score", 0)), reverse=True)
+        elif sort == "salary":
+            items.sort(key=lambda d: d.get("salary_max_lpa") or d.get("salary_min_lpa") or 0, reverse=True)
         elif sort == "company":
             items.sort(key=lambda d: (d.get("company") or "").lower())
-        elif sort == "posted":
+        elif sort in ("posted", "newest"):
             items.sort(key=lambda d: d.get("posted") or "", reverse=True)
 
+        total = len(items)
+        safe_ps = max(1, min(page_size, 500))
+        safe_p = max(1, page)
+        start = (safe_p - 1) * safe_ps
+        paged = items[start : start + safe_ps]
+
         return {
-            "items": items,
-            "total": len(items),
+            "items": paged,
+            "total": total,
+            "page": safe_p,
+            "page_size": safe_ps,
+            "filter_counts": counts,
             "mode": effective_mode,
             "resume_id": active_rid,
             "resume_name": active_rname,
@@ -459,19 +742,132 @@ def list_jobs(
 
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: int):
+def get_job(job_id: int, resume_id: int | None = None):
     with Session() as db:
         job = db.get(Job, job_id)
         if not job:
             raise HTTPException(404, "Job not found")
-        candidate = db.get(Candidate, 1)
+        skills, summary, active_rid, active_rname = _resolve_active_resume(db, resume_id)
         m = compute_job_match(
             job,
-            candidate.skills if candidate else [],
-            candidate.summary if candidate else "",
+            skills,
+            summary,
             _get_preferences(db),
+            resume_id=active_rid,
+            resume_name=active_rname,
         )
-        return {"job": _serialize_job(job, m), "match": m}
+        # Separate Company Information cleanly from Job Description!
+        comp = db.scalar(select(Company).where(Company.name == job.company))
+        app_row = db.scalar(select(Application).where(Application.job_id == job.id))
+        sections = extract_job_sections(job.description or "", company_name=job.company or "")
+
+        serialized = _serialize_job(job, m)
+        serialized["description"] = sections["description_text"]
+        serialized["description_html"] = sections["description_html"]
+        serialized["role_description_html"] = sections["role_description_html"]
+        serialized["company_overview"] = sections["company_overview"]
+        serialized["responsibilities_list"] = sections["responsibilities_list"]
+        serialized["requirements_list"] = sections["requirements_list"]
+        serialized["preferred_list"] = sections["preferred_list"]
+        serialized["description_quality"] = sections["description_quality"]
+        serialized["description_status_note"] = sections["description_status_note"]
+        serialized["application_status"] = app_row.status if app_row else None
+        serialized["is_applied"] = bool(app_row and app_row.status in APPLIED_STATUSES)
+        serialized["applied_at"] = (
+            app_row.applied_at.isoformat() if (app_row and getattr(app_row, "applied_at", None)) else None
+        )
+        serialized["application_id"] = app_row.id if app_row else None
+
+        company_profile = _serialize_company(comp) if comp else {
+            "name": job.company,
+            "domain": getattr(job, "canonical_domain", "") or "",
+            "official_website": "",
+            "careers_url": "",
+            "ats": job.ats,
+            "verification": "unknown",
+            "logo_url": "",
+        }
+        return {"job": serialized, "match": m, "company_profile": company_profile}
+
+
+@app.post("/api/jobs/{job_id}/refresh-description")
+async def refresh_job_description(job_id: int):
+    """Re-fetch the complete original job description directly from the official ATS/source."""
+    from app.connectors.base import fetch_with_retries
+
+    with Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, "Job not found")
+        sid = job.source_id or ""
+        ats = (job.ats or "").lower()
+        url = job.url or ""
+        company = job.company or ""
+        title = job.title or ""
+
+    fetched_html = ""
+    fetch_note = ""
+    try:
+        parts = sid.split(":")
+        if ats == "greenhouse" and len(parts) >= 3:
+            r, _ = await fetch_with_retries("GET", f"https://boards-api.greenhouse.io/v1/boards/{parts[1]}/jobs/{parts[2]}", timeout=15.0)
+            fetched_html = r.json().get("content") or ""
+            fetch_note = "Refreshed from Greenhouse official API."
+        elif ats == "lever" and len(parts) >= 3:
+            api_host = "api.eu.lever.co" if "eu.lever.co" in url else "api.lever.co"
+            r, _ = await fetch_with_retries("GET", f"https://{api_host}/v0/postings/{parts[1]}/{parts[2]}", timeout=15.0)
+            d = r.json()
+            fetched_html = "\n".join(filter(None, [
+                d.get("description") or d.get("descriptionPlain") or "",
+                "\n".join(
+                    f"<h3>{lst.get('text', '')}</h3>{lst.get('content', '')}"
+                    for lst in (d.get("lists") or []) if isinstance(lst, dict) and lst.get("content")
+                ),
+                d.get("additional") or d.get("additionalPlain") or "",
+            ]))
+            fetch_note = "Refreshed from Lever official API."
+        elif ats == "smartrecruiters" and len(parts) >= 3:
+            r, _ = await fetch_with_retries("GET", f"https://api.smartrecruiters.com/v1/companies/{parts[1]}/postings/{parts[2]}", timeout=15.0)
+            secs = (r.json().get("jobAd") or {}).get("sections") or {}
+            ordered = ["jobDescription", "qualifications", "additionalInformation", "companyDescription"]
+            fetched_html = "\n".join(
+                f"<h3>{secs[k].get('title', k)}</h3>\n{secs[k].get('text', '')}"
+                for k in ordered if isinstance(secs.get(k), dict) and str(secs[k].get("text") or "").strip()
+            )
+            fetch_note = "Refreshed from SmartRecruiters official API."
+        elif ats == "workable" and len(parts) >= 3:
+            r, _ = await fetch_with_retries("GET", f"https://apply.workable.com/api/v2/accounts/{parts[1]}/jobs/{parts[2]}", timeout=15.0)
+            d = r.json()
+            fetched_html = "\n".join(filter(None, [
+                f"<h3>Job Description</h3>\n{d['description']}" if d.get("description") else "",
+                f"<h3>Requirements</h3>\n{d['requirements']}" if d.get("requirements") else "",
+                f"<h3>Benefits</h3>\n{d['benefits']}" if d.get("benefits") else "",
+            ]))
+            fetch_note = "Refreshed from Workable official API."
+        elif url.startswith(("http://", "https://")):
+            from app.connectors.web_extractors import extract_jsonld_jobs
+            r, _ = await fetch_with_retries("GET", url, timeout=15.0, max_attempts=1)
+            jld = extract_jsonld_jobs(r.text, company, url)
+            if jld and jld[0].description:
+                fetched_html = jld[0].description
+                fetch_note = "Refreshed via schema.org JobPosting on official listing page."
+    except Exception as exc:
+        fetch_note = f"Refresh failed: {str(exc)[:200]}"
+
+    clean_html = sanitize_job_html(fetched_html)
+    if clean_html and len(plain_text(clean_html)) >= 40:
+        with Session() as db:
+            job = db.get(Job, job_id)
+            if job:
+                job.description = clean_html
+                req_s, pref_s = split_required_preferred_skills(title, clean_html)
+                if req_s:
+                    job.required_skills = req_s
+                if pref_s:
+                    job.preferred_skills = pref_s
+                job.updated = utcnow()
+                db.commit()
+    return {"refreshed": bool(clean_html), "length": len(plain_text(clean_html)), "note": fetch_note}
 
 
 # ---------------------------------------------------------------------------
@@ -479,28 +875,83 @@ def get_job(job_id: int):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/companies")
-def list_companies():
+def list_companies(
+    q: str = "",
+    industry: str = "",
+    locality: str = "",
+    company_stage: str = "",
+    company_size: str = "",
+    verification: str = "",
+    careers_status: str = "",
+    ats: str = "",
+    has_open_jobs: str = "",
+    bengaluru_only: bool = False,
+    startup_sme_only: bool = False,
+    region: str = "",
+):
     with Session() as db:
         all_companies = db.scalars(select(Company).order_by(Company.name.asc())).all()
-        active_jobs = db.scalars(select(Job).where(Job.active.is_(True))).all()
-        candidate = db.get(Candidate, 1)
-        cand_skills = candidate.skills if candidate else []
-        prefs = _get_preferences(db)
+        rows = db.execute(
+            select(Job.company, Job.is_fresher_friendly, Job.feed_bucket).where(Job.active.is_(True))
+        ).all()
 
         counts: dict[str, int] = {}
         rel_counts: dict[str, int] = {}
-        for j in active_jobs:
-            counts[j.company] = counts.get(j.company, 0) + 1
-            m = compute_job_match(j, cand_skills, "", prefs)
-            if m["role_score"] >= 70 or m["score"] >= 60:
-                rel_counts[j.company] = rel_counts.get(j.company, 0) + 1
+        for comp, is_fresher, bucket in rows:
+            counts[comp] = counts.get(comp, 0) + 1
+            if is_fresher or bucket == "best_matches":
+                rel_counts[comp] = rel_counts.get(comp, 0) + 1
 
-        return {
-            "items": [
-                _serialize_company(c, counts.get(c.name, 0), rel_counts.get(c.name, 0))
-                for c in all_companies
-            ]
-        }
+        ql = q.strip().lower()
+        ind_l = industry.strip().lower()
+        loc_l = locality.strip().lower()
+        stage_l = company_stage.strip().lower()
+        size_l = company_size.strip().lower()
+        ver_l = verification.strip().lower()
+        cs_l = careers_status.strip().lower()
+        ats_l = ats.strip().lower()
+        reg_l = region.strip().lower()
+        startup_stages = {"startup", "early_stage_startup", "bootstrapped", "small_business", "sme"}
+
+        items: list[dict[str, Any]] = []
+        for c in all_companies:
+            oj = counts.get(c.name, 0)
+            rj = rel_counts.get(c.name, 0)
+            c_stage = (getattr(c, "company_stage", "unknown") or "unknown").lower()
+            c_size = (getattr(c, "company_size", "") or "").lower()
+            c_ind = (getattr(c, "industry", "") or "").lower()
+            c_loc = (getattr(c, "locality", "") or "").lower()
+            c_cs = (getattr(c, "careers_status", "verification_pending") or "verification_pending").lower()
+            c_blr = bool(getattr(c, "bengaluru_verified", False)) or (c.region == "bengaluru")
+            if ql and ql not in f"{c.name} {c.domain} {c.careers_url} {c_ind} {c_loc} {c.discovery_source}".lower():
+                continue
+            if ind_l and ind_l not in c_ind:
+                continue
+            if loc_l and loc_l not in c_loc and loc_l not in (c.evidence or "").lower():
+                continue
+            if stage_l and c_stage != stage_l:
+                continue
+            if size_l and size_l not in c_size and size_l not in (getattr(c, "employee_range", "") or "").lower():
+                continue
+            if ver_l and (c.verification or "").lower() != ver_l:
+                continue
+            if cs_l and c_cs != cs_l:
+                continue
+            if ats_l and (c.ats or "").lower() != ats_l:
+                continue
+            if reg_l and (c.region or "").lower() != reg_l:
+                continue
+            if bengaluru_only and not c_blr:
+                continue
+            if startup_sme_only and c_stage not in startup_stages:
+                continue
+            if has_open_jobs == "true" and oj <= 0:
+                continue
+            if has_open_jobs == "false" and oj > 0:
+                continue
+            items.append(_serialize_company(c, oj, rj))
+
+        return {"items": items, "total": len(items)}
 
 
 @app.post("/api/companies")
@@ -1042,16 +1493,26 @@ def discovery_health():
 # ---------------------------------------------------------------------------
 
 @app.get("/api/matches")
-def get_matches(min_score: int = 0, mode: str = "", resume_id: int | None = None):
+def get_matches(
+    min_score: int = 0,
+    mode: str = "",
+    resume_id: int | None = None,
+    exclude_applied: bool = True,
+    show_applied: bool = False,
+):
     with Session() as db:
         prefs = _get_preferences(db)
         effective_mode = (mode or prefs.get("job_mode") or "all").lower()
         skills, summary, active_rid, active_rname = _resolve_active_resume(db, resume_id)
-        jobs = db.scalars(select(Job).where(Job.active.is_(True))).all()
+        jobs = db.scalars(select(Job).options(defer(Job.description)).where(Job.active.is_(True))).all()
+        applied_idx = build_applied_index(db)
+        eff_exclude = False if show_applied else exclude_applied
+        if eff_exclude:
+            jobs = [j for j in jobs if not is_job_suppressed(j, applied_idx)[0]]
         if effective_mode in ("technical", "non_technical"):
             jobs = [
                 j for j in jobs
-                if (getattr(j, "job_category", "") or classify_job(j.title, j.description)) == effective_mode
+                if (getattr(j, "job_category", "") or classify_job(j.title, "")) == effective_mode
             ]
         results = [
             compute_job_match(
@@ -1069,6 +1530,7 @@ def get_matches(min_score: int = 0, mode: str = "", resume_id: int | None = None
             "mode": effective_mode,
             "resume_id": active_rid,
             "resume_name": active_rname,
+            "applied_excluded": eff_exclude,
             "disclaimer": "JobPilot internal matching estimate — not an employer ATS score.",
         }
 
@@ -1089,20 +1551,24 @@ def recalculate_matches():
 @app.get("/api/skills/intelligence")
 def skill_intelligence():
     with Session() as db:
-        jobs = db.scalars(select(Job).where(Job.active.is_(True))).all()
+        rows = db.execute(
+            select(Job.title, Job.required_skills, Job.preferred_skills).where(Job.active.is_(True))
+        ).all()
         c = db.get(Candidate, 1)
         cand_skills = {s.lower() for s in (c.skills if c else [])}
         counts: dict[str, int] = {}
-        for j in jobs:
-            j_skills = j.required_skills or extract_skills_from_text(f"{j.title} {j.description}")
-            for s in set(j_skills) | set(j.preferred_skills or []):
-                sl = s.lower()
-                counts[sl] = counts.get(sl, 0) + 1
+        for title, req_skills, pref_skills in rows:
+            j_skills = req_skills or pref_skills or extract_skills_from_text(title or "")
+            for s in set(j_skills or []) | set(pref_skills or []):
+                sl = str(s).lower().strip()
+                if sl:
+                    counts[sl] = counts.get(sl, 0) + 1
+        total = max(1, len(rows))
         items = [
-            {"skill": k, "demand": v, "candidate_has_skill": k in cand_skills, "pct": round(100 * v / max(1, len(jobs)))}
+            {"skill": k, "demand": v, "candidate_has_skill": k in cand_skills, "pct": round(100 * v / total)}
             for k, v in sorted(counts.items(), key=lambda p: p[1], reverse=True)[:30]
         ]
-        return {"jobs_analyzed": len(jobs), "items": items}
+        return {"jobs_analyzed": len(rows), "items": items}
 
 
 # ---------------------------------------------------------------------------
@@ -1112,14 +1578,46 @@ def skill_intelligence():
 @app.post("/api/applications")
 def create_application(data: ApplicationInput):
     with Session() as db:
-        if not db.get(Job, data.job_id):
+        job_row = db.get(Job, data.job_id)
+        if not job_row:
             raise HTTPException(404, "Job not found")
+        now = utcnow()
+        populate_job_dedup_keys(job_row, build_company_domain_map(db))
         existing = db.scalar(select(Application).where(Application.job_id == data.job_id))
         if existing:
+            # Explicit status upgrade (e.g., user clicked "Mark as Applied" on a saved job)
+            if data.status and data.status != existing.status and data.status != "saved":
+                existing.status = data.status
+                if data.status in APPLIED_STATUSES and not existing.applied_at:
+                    existing.applied_at = now
+                if data.notes:
+                    existing.notes = data.notes
+                if data.resume_id:
+                    existing.resume_id = data.resume_id
+                    r_obj = db.get(Resume, data.resume_id)
+                    if r_obj:
+                        existing.resume_name = r_obj.name
+                if data.resume_version_id:
+                    existing.resume_version_id = data.resume_version_id
+                existing.updated = now
+                db.commit()
+                db.refresh(existing)
+                return {
+                    "id": existing.id,
+                    "status": existing.status,
+                    "updated": True,
+                    "applied_at": existing.applied_at.isoformat() if existing.applied_at else None,
+                    "is_applied": existing.status in APPLIED_STATUSES,
+                    "resume_id": existing.resume_id,
+                    "resume_version_id": existing.resume_version_id,
+                    "resume_name": existing.resume_name,
+                }
             return {
                 "id": existing.id,
                 "status": existing.status,
                 "duplicate": True,
+                "applied_at": existing.applied_at.isoformat() if existing.applied_at else None,
+                "is_applied": existing.status in APPLIED_STATUSES,
                 "resume_id": existing.resume_id,
                 "resume_name": existing.resume_name,
             }
@@ -1142,6 +1640,7 @@ def create_application(data: ApplicationInput):
             resume_version_id=data.resume_version_id,
             resume_name=rname,
             cover_letter=data.cover_letter,
+            applied_at=now if data.status in APPLIED_STATUSES else None,
         )
         db.add(item)
         db.commit()
@@ -1149,6 +1648,8 @@ def create_application(data: ApplicationInput):
         return {
             "id": item.id,
             "status": item.status,
+            "applied_at": item.applied_at.isoformat() if item.applied_at else None,
+            "is_applied": item.status in APPLIED_STATUSES,
             "resume_id": item.resume_id,
             "resume_version_id": item.resume_version_id,
             "resume_name": item.resume_name,
@@ -1159,24 +1660,106 @@ def create_application(data: ApplicationInput):
 def list_applications():
     with Session() as db:
         rows = db.scalars(select(Application).order_by(Application.updated.desc())).all()
+        job_ids = [a.job_id for a in rows if a.job_id]
+        jobs_map = {}
+        if job_ids:
+            j_rows = db.scalars(
+                select(Job).options(defer(Job.description)).where(Job.id.in_(job_ids))
+            ).all()
+            jobs_map = {j.id: j for j in j_rows}
         items = []
         for a in rows:
-            j = db.get(Job, a.job_id)
+            j = jobs_map.get(a.job_id)
             items.append({
                 "id": a.id,
                 "job_id": a.job_id,
                 "job": j.title if j else "",
                 "company": j.company if j else "",
+                "location": j.location if j else "",
+                "workplace_type": j.workplace_type if j else "",
+                "employment_type": j.employment_type if j else "",
+                "salary": j.salary if j else "",
+                "fresher_category": j.fresher_category if j else "",
+                "is_fresher_friendly": bool(j.is_fresher_friendly) if j else False,
+                "ats": j.ats if j else "",
+                "source_type": j.source_type if j else "",
                 "url": j.url if j else "",
+                "apply_url": (j.apply_url or j.url) if j else "",
+                "posted": j.posted_at.isoformat() if (j and j.posted_at) else "",
                 "status": a.status,
+                "is_applied": a.status in APPLIED_STATUSES,
+                "applied_at": a.applied_at.isoformat() if getattr(a, "applied_at", None) else (a.updated.isoformat() if a.status in APPLIED_STATUSES else None),
                 "notes": a.notes,
                 "resume_id": a.resume_id,
                 "resume_version_id": a.resume_version_id,
                 "resume_name": a.resume_name or "",
                 "has_cover_letter": bool(a.cover_letter),
                 "updated": a.updated.isoformat(),
+                "created": a.created.isoformat(),
             })
         return {"items": items}
+
+
+@app.post("/api/applications/{application_id}/undo-applied")
+def undo_applied_status(application_id: int, payload: dict[str, Any] | None = None):
+    restore_to = str((payload or {}).get("restore_to", "none")).lower()
+    with Session() as db:
+        a = db.get(Application, application_id)
+        if not a:
+            raise HTTPException(404, "Application not found")
+        job_id = a.job_id
+        if restore_to == "saved":
+            a.status = "saved"
+            a.applied_at = None
+            a.updated = utcnow()
+            db.commit()
+            return {"undone": True, "application_id": application_id, "job_id": job_id, "status": "saved", "restored_to_discovery": True}
+        db.delete(a)
+        db.commit()
+        return {"undone": True, "application_id": application_id, "job_id": job_id, "status": None, "restored_to_discovery": True}
+
+
+@app.post("/api/applications/by-job/{job_id}/undo-applied")
+def undo_applied_by_job(job_id: int, payload: dict[str, Any] | None = None):
+    restore_to = str((payload or {}).get("restore_to", "none")).lower()
+    with Session() as db:
+        rows = db.scalars(select(Application).where(Application.job_id == job_id)).all()
+        if not rows:
+            raise HTTPException(404, "Application not found for this job")
+        if restore_to == "saved":
+            for a in rows:
+                a.status = "saved"
+                a.applied_at = None
+                a.updated = utcnow()
+            db.commit()
+            return {"undone": True, "job_id": job_id, "status": "saved", "restored_to_discovery": True}
+        for a in rows:
+            db.delete(a)
+        db.commit()
+        return {"undone": True, "job_id": job_id, "status": None, "restored_to_discovery": True}
+
+
+@app.delete("/api/applications/by-job/{job_id}")
+def delete_application_by_job(job_id: int):
+    with Session() as db:
+        rows = db.scalars(select(Application).where(Application.job_id == job_id)).all()
+        if not rows:
+            raise HTTPException(404, "Saved job not found")
+        for r in rows:
+            db.delete(r)
+        db.commit()
+        return {"deleted": len(rows), "job_id": job_id}
+
+
+@app.delete("/api/applications/{application_id}")
+def delete_application(application_id: int):
+    with Session() as db:
+        a = db.get(Application, application_id)
+        if not a:
+            raise HTTPException(404, "Application not found")
+        db.delete(a)
+        db.commit()
+        return {"deleted": 1, "id": application_id}
 
 
 @app.patch("/api/applications/{application_id}")
@@ -1193,10 +1776,19 @@ def update_application(application_id: int, payload: dict[str, Any]):
         if not a:
             raise HTTPException(404, "Application not found")
         a.status = status
+        if status in APPLIED_STATUSES and not a.applied_at:
+            a.applied_at = utcnow()
+        elif status in ("saved", "ready_to_apply"):
+            a.applied_at = None
         a.notes = str(payload.get("notes", a.notes))
         a.updated = utcnow()
         db.commit()
-        return {"id": a.id, "status": a.status}
+        return {
+            "id": a.id,
+            "status": a.status,
+            "is_applied": a.status in APPLIED_STATUSES,
+            "applied_at": a.applied_at.isoformat() if a.applied_at else None,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1520,20 +2112,23 @@ def save_settings(data: PreferencesInput):
 @app.get("/api/notifications")
 def list_notifications():
     with Session() as db:
-        rows = db.scalars(select(Notification).order_by(Notification.created.desc()).limit(100)).all()
-        return {
-            "items": [
-                {
-                    "id": n.id,
-                    "kind": n.kind,
-                    "message": n.message,
-                    "job_id": n.job_id,
-                    "read": n.read,
-                    "created": n.created.isoformat(),
-                }
-                for n in rows
-            ]
-        }
+        applied_idx = build_applied_index(db)
+        rows = db.scalars(select(Notification).order_by(Notification.created.desc()).limit(150)).all()
+        items = []
+        for n in rows:
+            if n.kind == "new_job" and n.job_id and n.job_id in applied_idx.exact_job_ids:
+                continue
+            items.append({
+                "id": n.id,
+                "kind": n.kind,
+                "message": n.message,
+                "job_id": n.job_id,
+                "read": n.read,
+                "created": n.created.isoformat(),
+            })
+            if len(items) >= 100:
+                break
+        return {"items": items}
 
 
 @app.patch("/api/notifications/{notification_id}")
@@ -1628,3 +2223,9 @@ async def evaluate_answer(payload: dict[str, Any]):
 # Mount v2 router after static /api/resumes/versions route so dynamic /{resume_id} does not shadow it.
 app.include_router(v2_router)
 app.include_router(agent_router)
+app.include_router(auth_router)
+app.include_router(dashboard_router)
+app.include_router(hybrid_router)
+app.include_router(quality_router)
+app.include_router(bengaluru_router)
+app.include_router(diagnostics_router)

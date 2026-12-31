@@ -8,9 +8,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 ROOT_DIR = Path(__file__).resolve().parents[3]
+load_dotenv(ROOT_DIR / ".env", override=False)
 DEFAULT_DB_PATH = (ROOT_DIR / "jobpilot.db").as_posix()
 
 

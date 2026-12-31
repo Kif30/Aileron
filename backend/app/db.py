@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from sqlalchemy import Boolean, DateTime, Integer, JSON, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import Boolean, DateTime, Float, Integer, JSON, String, Text, UniqueConstraint, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 load_dotenv()
@@ -20,9 +20,18 @@ DATABASE_URL = os.getenv(
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    connect_args={"check_same_thread": False, "timeout": 30} if DATABASE_URL.startswith("sqlite") else {},
     pool_pre_ping=True,
 )
+
+if DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_wal(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.close()
 Session = sessionmaker(engine, expire_on_commit=False)
 
 
@@ -54,6 +63,20 @@ class Company(Base):
     last_successful_scan: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     integration_health: Mapped[str] = mapped_column(String(40), default="unknown")
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=utcnow)
+    region: Mapped[str] = mapped_column(String(60), default="other")
+    industry: Mapped[str] = mapped_column(String(100), default="")
+    company_size: Mapped[str] = mapped_column(String(60), default="")
+    # Additive Bengaluru discovery & stage metadata (migration 0012)
+    company_stage: Mapped[str] = mapped_column(String(40), default="unknown")
+    employee_range: Mapped[str] = mapped_column(String(40), default="")
+    founding_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    locality: Mapped[str] = mapped_column(String(120), default="")
+    bengaluru_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    bengaluru_evidence: Mapped[str] = mapped_column(Text, default="")
+    careers_status: Mapped[str] = mapped_column(String(40), default="verification_pending")
+    source_provenance: Mapped[list] = mapped_column(JSON, default=list)
+    next_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class Job(Base):
@@ -86,6 +109,30 @@ class Job(Base):
     updated_at_source: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Multi-mode job classification (migration 0007)
     job_category: Mapped[str] = mapped_column(String(32), default="technical")
+    # Fresher & remote eligibility fields (migration 0009)
+    fresher_category: Mapped[str] = mapped_column(String(40), default="experience_unclear")
+    is_fresher_friendly: Mapped[bool] = mapped_column(Boolean, default=False)
+    remote_eligibility: Mapped[str] = mapped_column(String(40), default="eligibility_unclear")
+    eligible_countries: Mapped[str] = mapped_column(String(400), default="")
+    timezone_req: Mapped[str] = mapped_column(String(200), default="")
+    salary_min_lpa: Mapped[float | None] = mapped_column(Float, nullable=True)
+    salary_max_lpa: Mapped[float | None] = mapped_column(Float, nullable=True)
+    salary_currency: Mapped[str] = mapped_column(String(16), default="")
+    # Hybrid source provenance (migration 0010)
+    source_type: Mapped[str] = mapped_column(String(40), default="official_ats")
+    industry: Mapped[str] = mapped_column(String(100), default="")
+    # Strict fresher evidence & quality overhaul (migration 0011)
+    mandatory_experience: Mapped[str] = mapped_column(String(200), default="")
+    preferred_experience: Mapped[str] = mapped_column(String(200), default="")
+    fresher_evidence: Mapped[str] = mapped_column(Text, default="")
+    remote_evidence: Mapped[str] = mapped_column(Text, default="")
+    feed_bucket: Mapped[str] = mapped_column(String(32), default="needs_review")
+    is_stale: Mapped[bool] = mapped_column(Boolean, default=False)
+    responsibilities: Mapped[str] = mapped_column(Text, default="")
+    # Additive applied-deduplication keys (migration 0012)
+    requisition_id: Mapped[str] = mapped_column(String(160), default="", index=True)
+    canonical_domain: Mapped[str] = mapped_column(String(255), default="", index=True)
+    canonical_apply_url: Mapped[str] = mapped_column(String(1000), default="")
 
 
 class Application(Base):
@@ -102,6 +149,9 @@ class Application(Base):
     resume_version_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     resume_name: Mapped[str] = mapped_column(String(200), default="")
     cover_letter: Mapped[str] = mapped_column(Text, default="")
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # Applied timestamp (migration 0012)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Candidate(Base):
@@ -221,6 +271,7 @@ class Resume(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
 
 class ResumeJobMatch(Base):
@@ -271,6 +322,7 @@ class AgentConversation(Base):
     job_mode: Mapped[str] = mapped_column(String(32), default="all")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
 
 class AgentMessage(Base):
@@ -310,3 +362,85 @@ class FollowupReminder(Base):
     note: Mapped[str] = mapped_column(Text, default="")
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    google_sub: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(200), default="")
+    picture: Mapped[str] = mapped_column(String(1000), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_login: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Additive email/password auth fields (migration 0013)
+    password_hash: Mapped[str] = mapped_column(String(255), default="")
+    auth_provider: Mapped[str] = mapped_column(String(32), default="google")
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Additive multi-OAuth & onboarding fields (migration 0014)
+    github_sub: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    microsoft_sub: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    linked_providers: Mapped[list] = mapped_column(JSON, default=list)
+    terms_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    onboarding_completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DiscoverySource(Base):
+    __tablename__ = "discovery_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(140))
+    source_type: Mapped[str] = mapped_column(String(40))
+    access_method: Mapped[str] = mapped_column(String(80), default="")
+    status: Mapped[str] = mapped_column(String(40), default="supported")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    rate_limit: Mapped[str] = mapped_column(String(80), default="polite")
+    last_run: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    jobs_found: Mapped[int] = mapped_column(Integer, default=0)
+    companies_found: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    # Source performance dashboard metrics (migration 0011)
+    searches_executed: Mapped[int] = mapped_column(Integer, default=0)
+    unique_jobs: Mapped[int] = mapped_column(Integer, default=0)
+    fresher_jobs: Mapped[int] = mapped_column(Integer, default=0)
+    relevant_jobs: Mapped[int] = mapped_column(Integer, default=0)
+    duplicates_merged: Mapped[int] = mapped_column(Integer, default=0)
+    failed_requests: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class JobSource(Base):
+    __tablename__ = "job_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(Integer, index=True)
+    source_provider: Mapped[str] = mapped_column(String(80), index=True)
+    source_type: Mapped[str] = mapped_column(String(40), default="job_portal")
+    source_url: Mapped[str] = mapped_column(String(1000))
+    is_official: Mapped[bool] = mapped_column(Boolean, default=False)
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_verified: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

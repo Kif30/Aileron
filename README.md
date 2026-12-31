@@ -14,11 +14,11 @@ JobPilot is a local-first job discovery workspace with FastAPI, persistent SQL s
 
 1. Install Node.js and Python, and start Docker Desktop.
 2. Open PowerShell in this folder and run `Set-ExecutionPolicy -Scope Process Bypass`, then `./start.ps1`.
-3. Open the URL printed by the launcher (normally http://127.0.0.1:3000; it selects 3010 if 3000 is already occupied). API docs are at http://127.0.0.1:8002/docs.
+3. Open the URL printed by the launcher (normally http://127.0.0.1:3000; it selects 3010 if 3000 is already occupied). API docs are at http://127.0.0.1:8000/docs.
 4. Configure a company in the Companies page or POST `/api/companies`, for example `{"name":"Example","careers_url":"https://boards.greenhouse.io/example","ats":"greenhouse"}`. Redirect/host evidence is recorded. Third party ATS pages may remain `needs_review`; HTTP success alone is not proof of company ownership.
 5. Use **Scan Company for Jobs** on Companies or POST `/api/companies/{id}/scan`; POST `/api/scan` scans all verified boards. The scan reports fetched, new, updated, closed, retries and per-company failures. Jobs retain their official application URLs.
 
-Without Docker the backend uses local SQLite. Copy `.env.example` to `.env` to configure `DATABASE_URL`, Ollama, or a permitted company-search provider. The launcher uses a project virtual environment at `backend/.venv-repair` and binds the API to localhost port 8002.
+Without Docker the backend uses local SQLite. Copy `.env.example` to `.env` to configure `DATABASE_URL`, Ollama, or a permitted company-search provider. The launcher uses a project virtual environment at `backend/.venv-repair` and binds the API to localhost port 8000.
 
 ## Local AI
 

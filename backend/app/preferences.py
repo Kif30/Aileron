@@ -55,15 +55,19 @@ DEFAULT_PREFERENCES: dict = {
         "Technical Recruiter",
     ],
     "locations": [
-        "Bengaluru, India",
+        "Bengaluru, Karnataka",
+        "Tumakuru, Karnataka",
         "Remote - India",
+        "Remote - Worldwide (India eligible)",
     ],
     "experience": [
-        "Freshers",
-        "Graduate roles",
+        "Fresher",
         "Entry-level",
+        "Graduate",
+        "0 years",
+        "0–1 years",
         "0–2 years",
-        "Internships",
+        "Graduate trainee",
     ],
     "work_modes": [
         "Work from office",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import urlparse
 
 from app.connectors.ats_detect import detect_ats
@@ -14,6 +15,7 @@ from app.normalize import (
     infer_workplace,
     parse_posted,
     plain_text,
+    sanitize_job_html,
     split_required_preferred_skills,
 )
 
@@ -35,10 +37,11 @@ def _enrich_job(
     ats: str = "",
     original_source: str = "",
 ) -> NormalizedJob:
-    desc = plain_text(description_raw)
+    desc_html = sanitize_job_html(description_raw)
+    desc_flat = plain_text(desc_html)
     clean_url = canonicalize_url(url)
     clean_apply = canonicalize_url(apply_url or url)
-    req_skills, pref_skills = split_required_preferred_skills(title, desc)
+    req_skills, pref_skills = split_required_preferred_skills(title, desc_html)
     return NormalizedJob(
         source_id=str(source_id),
         title=title.strip()[:300],
@@ -46,14 +49,14 @@ def _enrich_job(
         url=clean_url,
         apply_url=clean_apply,
         location=(location or "").strip()[:300],
-        workplace_type=infer_workplace(location, desc, workplace_explicit),
+        workplace_type=infer_workplace(location, desc_flat, workplace_explicit),
         employment_type=(employment_type or "").strip()[:100],
-        experience_requirements=infer_experience(desc, title),
-        description=desc,
+        experience_requirements=infer_experience(desc_flat, title),
+        description=desc_html,
         required_skills=req_skills,
         preferred_skills=pref_skills,
-        education_requirements=infer_education(desc),
-        salary=infer_salary(desc, salary_explicit),
+        education_requirements=infer_education(desc_flat),
+        salary=infer_salary(desc_flat, salary_explicit),
         posted_at=posted_at,
         updated_at_source=updated_at_source,
         ats=ats,
@@ -137,14 +140,17 @@ class LeverConnector(BaseConnector):
                 curr = salary_obj.get("currency", "")
                 salary_str = f"{curr} {salary_obj.get('min', '')}-{salary_obj.get('max', '')} {salary_obj.get('interval', '')}".strip()
             desc_parts = [
-                j.get("descriptionPlain") or j.get("description") or "",
-                " ".join(
-                    f"{lst.get('text', '')}: {lst.get('content', '')}"
+                j.get("description") or j.get("descriptionPlain") or "",
+                "\n".join(
+                    f"<h3>{lst.get('text', '')}</h3><ul>{lst.get('content', '')}</ul>"
+                    if "<li" not in str(lst.get("content", "")).lower()
+                    else f"<h3>{lst.get('text', '')}</h3>{lst.get('content', '')}"
                     for lst in (j.get("lists") or [])
-                    if isinstance(lst, dict)
+                    if isinstance(lst, dict) and lst.get("content")
                 ),
-                j.get("additionalPlain") or j.get("additional") or "",
+                j.get("additional") or j.get("additionalPlain") or "",
             ]
+            desc_html_raw = "\n".join(p for p in desc_parts if p and p.strip())
             jobs.append(
                 _enrich_job(
                     source_id=f"lever:{tok}:{j.get('id') or link}",
@@ -155,7 +161,7 @@ class LeverConnector(BaseConnector):
                     location=loc,
                     workplace_explicit=j.get("workplaceType") or "",
                     employment_type=cats.get("commitment") or "",
-                    description_raw="\n".join(desc_parts),
+                    description_raw=desc_html_raw,
                     salary_explicit=salary_str,
                     posted_at=parse_posted(j.get("createdAt")),
                     ats="lever",
@@ -241,27 +247,43 @@ class WorkdayConnector(BaseConnector):
             if not batch or offset + len(batch) >= total:
                 break
             offset += len(batch)
-        jobs: list[NormalizedJob] = []
-        for j in items:
+        sem = asyncio.Semaphore(4)
+
+        async def _build_wd_job(j: dict) -> NormalizedJob | None:
             title = j.get("title") or ""
             external = j.get("externalPath") or ""
             link = f"{parsed.scheme}://{parsed.netloc}{external}" if external.startswith("/") else careers_url
             if not title:
-                continue
-            jobs.append(
-                _enrich_job(
-                    source_id=f"wd:{tenant}:{site}:{external or title}",
-                    title=title,
-                    company=company_name,
-                    url=link,
-                    apply_url=link,
-                    location=j.get("locationsText") or "",
-                    description_raw=j.get("jobDescription") or j.get("bulletFields") or "",
-                    posted_at=parse_posted(j.get("postedOn")),
-                    ats="workday",
-                    original_source=endpoint,
-                )
+                return None
+            desc_raw = str(j.get("jobDescription") or "")
+            if not desc_raw and external.startswith("/"):
+                async with sem:
+                    try:
+                        det_resp, _ = await fetch_with_retries(
+                            "GET",
+                            f"{parsed.scheme}://{parsed.netloc}/wday/cxs/{tenant}/{site}{external}",
+                            timeout=12.0,
+                            max_attempts=1,
+                        )
+                        info = det_resp.json().get("jobPostingInfo") or {}
+                        desc_raw = str(info.get("jobDescription") or "")
+                    except Exception:
+                        pass
+            return _enrich_job(
+                source_id=f"wd:{tenant}:{site}:{external or title}",
+                title=title,
+                company=company_name,
+                url=link,
+                apply_url=link,
+                location=j.get("locationsText") or "",
+                description_raw=desc_raw,
+                posted_at=parse_posted(j.get("postedOn")),
+                ats="workday",
+                original_source=endpoint,
             )
+
+        results = await asyncio.gather(*[_build_wd_job(j) for j in items[:150]])
+        jobs = [r for r in results if r is not None]
         return ConnectorResult(jobs=jobs, ats="workday", method="workday_cxs", retries=total_retries)
 
 
@@ -274,38 +296,84 @@ class SmartRecruitersConnector(BaseConnector):
         tok = token or detect_ats(careers_url)[1]
         if not tok:
             raise RuntimeError(f"Could not extract SmartRecruiters company identifier from {careers_url}")
+        items: list[dict] = []
         endpoint = f"https://api.smartrecruiters.com/v1/companies/{tok}/postings?limit=100"
-        resp, retries = await fetch_with_retries("GET", endpoint)
-        data = resp.json()
-        items = data.get("content", []) if isinstance(data, dict) else []
-        jobs: list[NormalizedJob] = []
-        for j in items:
+        total_retries = 0
+        offset = 0
+        while offset < 300:
+            page_url = f"https://api.smartrecruiters.com/v1/companies/{tok}/postings?limit=100&offset={offset}"
+            resp, r_cnt = await fetch_with_retries("GET", page_url)
+            total_retries += r_cnt
+            data = resp.json()
+            batch = data.get("content", []) if isinstance(data, dict) else []
+            items.extend(batch)
+            total_found = int(data.get("totalFound", len(items))) if isinstance(data, dict) else len(items)
+            if not batch or offset + len(batch) >= total_found:
+                break
+            offset += 100
+        retries = total_retries
+        def _format_sr_sections(secs: dict) -> str:
+            ordered = ["jobDescription", "qualifications", "additionalInformation", "companyDescription"]
+            parts: list[str] = []
+            for key in ordered:
+                sec = secs.get(key)
+                if isinstance(sec, dict) and str(sec.get("text") or "").strip():
+                    sec_title = str(sec.get("title") or key).strip()
+                    parts.append(f"<h3>{sec_title}</h3>\n{sec.get('text')}")
+            for key, sec in secs.items():
+                if key not in ordered and isinstance(sec, dict) and str(sec.get("text") or "").strip():
+                    parts.append(f"<h3>{sec.get('title') or key}</h3>\n{sec.get('text')}")
+            return "\n".join(parts)
+
+        sem = asyncio.Semaphore(5)
+
+        async def _build_sr_job(j: dict) -> NormalizedJob | None:
             title = j.get("name") or ""
             jid = j.get("id") or ""
             if not title or not jid:
-                continue
+                return None
             loc_obj = j.get("location") or {}
             loc_parts = [loc_obj.get("city"), loc_obj.get("region"), loc_obj.get("country")]
             loc = ", ".join(p for p in loc_parts if p)
             wp = "Remote" if loc_obj.get("remote") else ("Hybrid" if loc_obj.get("hybrid") else "")
             emp = (j.get("typeOfEmployment") or {}).get("label") or ""
             link = f"https://jobs.smartrecruiters.com/{tok}/{jid}"
-            jobs.append(
-                _enrich_job(
-                    source_id=f"sr:{tok}:{jid}",
-                    title=title,
-                    company=company_name,
-                    url=link,
-                    apply_url=link,
-                    location=loc,
-                    workplace_explicit=wp,
-                    employment_type=emp,
-                    description_raw=j.get("jobAd", {}).get("sections", "") if isinstance(j.get("jobAd"), dict) else "",
-                    posted_at=parse_posted(j.get("releasedDate")),
-                    ats="smartrecruiters",
-                    original_source=endpoint,
-                )
+            desc_raw = ""
+            if isinstance(j.get("jobAd"), dict):
+                secs = j["jobAd"].get("sections") or {}
+                desc_raw = _format_sr_sections(secs) if isinstance(secs, dict) else str(secs)
+            # Fetch detail endpoint politely for ALL postings omitting descriptions (removed idx < 40 cap!)
+            if not desc_raw:
+                async with sem:
+                    try:
+                        det_resp, _ = await fetch_with_retries(
+                            "GET",
+                            f"https://api.smartrecruiters.com/v1/companies/{tok}/postings/{jid}",
+                            timeout=12.0,
+                            max_attempts=1,
+                        )
+                        secs = (det_resp.json().get("jobAd") or {}).get("sections") or {}
+                        if isinstance(secs, dict):
+                            desc_raw = _format_sr_sections(secs)
+                    except Exception:
+                        pass
+            return _enrich_job(
+                source_id=f"sr:{tok}:{jid}",
+                title=title,
+                company=company_name,
+                url=link,
+                apply_url=link,
+                location=loc,
+                workplace_explicit=wp,
+                employment_type=emp,
+                description_raw=desc_raw,
+                posted_at=parse_posted(j.get("releasedDate")),
+                ats="smartrecruiters",
+                original_source=endpoint,
             )
+
+        results = await asyncio.gather(*[_build_sr_job(j) for j in items])
+        jobs = [r for r in results if r is not None]
         return ConnectorResult(jobs=jobs, ats="smartrecruiters", method="smartrecruiters_api", retries=retries)
 
 
@@ -332,7 +400,13 @@ class RecruiteeConnector(BaseConnector):
                 continue
             loc = j.get("location") or ", ".join(p for p in [j.get("city"), j.get("country")] if p)
             wp = "Remote" if j.get("remote") else ("Hybrid" if j.get("hybrid") else "")
-            desc = f"{j.get('description') or ''} {j.get('requirements') or ''}"
+            desc_parts = []
+            if j.get("description"):
+                desc_parts.append(f"<h3>Job Description</h3>\n{j['description']}")
+            if j.get("requirements"):
+                desc_parts.append(f"<h3>Requirements</h3>\n{j['requirements']}")
+            if j.get("benefits"):
+                desc_parts.append(f"<h3>Benefits</h3>\n{j['benefits']}")
             jobs.append(
                 _enrich_job(
                     source_id=f"recruitee:{tok}:{j.get('id') or link}",
@@ -343,7 +417,7 @@ class RecruiteeConnector(BaseConnector):
                     location=loc,
                     workplace_explicit=wp,
                     employment_type=j.get("employment_type_code") or "",
-                    description_raw=desc,
+                    description_raw="\n".join(desc_parts),
                     posted_at=parse_posted(j.get("published_at") or j.get("created_at")),
                     ats="recruitee",
                     original_source=endpoint,
@@ -412,33 +486,56 @@ class WorkableConnector(BaseConnector):
         )
         data = resp.json()
         items = data.get("results", []) if isinstance(data, dict) else []
-        jobs: list[NormalizedJob] = []
-        for j in items:
+        sem = asyncio.Semaphore(4)
+
+        async def _build_wk_job(j: dict) -> NormalizedJob | None:
             title = j.get("title") or ""
             shortcode = j.get("shortcode") or ""
             link = f"https://apply.workable.com/{tok}/j/{shortcode}/" if shortcode else careers_url
             if not title:
-                continue
+                return None
             loc_obj = j.get("location") or {}
             loc_parts = [loc_obj.get("city"), loc_obj.get("region"), loc_obj.get("country")]
             loc = ", ".join(p for p in loc_parts if p)
             wp = "Remote" if j.get("remote") or j.get("workplace") == "remote" else str(j.get("workplace") or "")
-            jobs.append(
-                _enrich_job(
-                    source_id=f"workable:{tok}:{shortcode or j.get('id') or link}",
-                    title=title,
-                    company=company_name,
-                    url=link,
-                    apply_url=link,
-                    location=loc,
-                    workplace_explicit=wp,
-                    employment_type=j.get("type") or "",
-                    description_raw=j.get("description") or "",
-                    posted_at=parse_posted(j.get("published")),
-                    ats="workable",
-                    original_source=endpoint,
-                )
+            desc_parts: list[str] = []
+            if j.get("description"):
+                desc_parts.append(str(j["description"]))
+            if not desc_parts and shortcode:
+                async with sem:
+                    try:
+                        det_resp, _ = await fetch_with_retries(
+                            "GET",
+                            f"https://apply.workable.com/api/v2/accounts/{tok}/jobs/{shortcode}",
+                            timeout=12.0,
+                            max_attempts=1,
+                        )
+                        det = det_resp.json()
+                        if det.get("description"):
+                            desc_parts.append(f"<h3>Job Description</h3>\n{det['description']}")
+                        if det.get("requirements"):
+                            desc_parts.append(f"<h3>Requirements</h3>\n{det['requirements']}")
+                        if det.get("benefits"):
+                            desc_parts.append(f"<h3>Benefits</h3>\n{det['benefits']}")
+                    except Exception:
+                        pass
+            return _enrich_job(
+                source_id=f"workable:{tok}:{shortcode or j.get('id') or link}",
+                title=title,
+                company=company_name,
+                url=link,
+                apply_url=link,
+                location=loc,
+                workplace_explicit=wp,
+                employment_type=j.get("type") or "",
+                description_raw="\n".join(desc_parts),
+                posted_at=parse_posted(j.get("published")),
+                ats="workable",
+                original_source=endpoint,
             )
+
+        results = await asyncio.gather(*[_build_wk_job(j) for j in items])
+        jobs = [r for r in results if r is not None]
         return ConnectorResult(jobs=jobs, ats="workable", method="workable_api", retries=retries)
 
 

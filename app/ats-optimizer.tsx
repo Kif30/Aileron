@@ -5,63 +5,80 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Compass,
   Download,
+  Heart,
   Save,
   ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import { StatusBadge } from './components';
-
-const API = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://127.0.0.1:8002/api';
+import { API_BASE as API } from '@/lib/api/client';
 
 export default function AtsOptimizer({
+  initialJobId = null,
   onToast,
+  onNavigate,
 }: {
+  initialJobId?: number | null;
   onToast?: (msg: string) => void;
+  onNavigate?: (page: string) => void;
 }) {
   const [resumes, setResumes] = useState<any[]>([]);
-  const [jobs, setJobs] = useState<any[]>([]);
+  const [savedJobs, setSavedJobs] = useState<any[]>([]);
   const [selectedResume, setSelectedResume] = useState<string>('');
-  const [selectedJob, setSelectedJob] = useState<string>('');
-  const [customTitle, setCustomTitle] = useState('');
-  const [customCompany, setCustomCompany] = useState('');
-  const [customDesc, setCustomDesc] = useState('');
+  const [selectedJob, setSelectedJob] = useState<string>(initialJobId ? String(initialJobId) : '');
+  const [loading, setLoading] = useState(true);
   const [opt, setOpt] = useState<any>(null);
   const [busy, setBusy] = useState(false);
 
+  async function loadSources() {
+    setLoading(true);
+    try {
+      const [rs, apps] = await Promise.all([
+        fetch(`${API}/resumes/library`, { credentials: 'include' }).then((r) => r.json()),
+        fetch(`${API}/applications`, { credentials: 'include' }).then((r) => r.json()),
+      ]);
+      const rList = rs.items || [];
+      setResumes(rList);
+      const def = rList.find((x: any) => x.is_default) || rList[0];
+      if (def) setSelectedResume((cur) => cur || String(def.id));
+
+      // STRICT: Only jobs currently in Saved Jobs (status === 'saved') are eligible!
+      const onlySaved = (apps.items || []).filter((a: any) => a.status === 'saved');
+      setSavedJobs(onlySaved);
+
+      if (initialJobId && onlySaved.some((x: any) => x.job_id === initialJobId)) {
+        setSelectedJob(String(initialJobId));
+      } else if (!onlySaved.some((x: any) => String(x.job_id) === selectedJob)) {
+        setSelectedJob(onlySaved[0] ? String(onlySaved[0].job_id) : '');
+      }
+    } catch {
+    } finally {
+      setLoading(false);
+    }
+  }
+
   useEffect(() => {
-    Promise.all([
-      fetch(`${API}/resumes/library`).then((r) => r.json()),
-      fetch(`${API}/jobs`).then((r) => r.json()),
-    ])
-      .then(([rs, js]) => {
-        const rList = rs.items || [];
-        setResumes(rList);
-        const def = rList.find((x: any) => x.is_default) || rList[0];
-        if (def) setSelectedResume(String(def.id));
-        setJobs((js.items || []).slice(0, 100));
-      })
-      .catch(() => {});
-  }, []);
+    loadSources();
+  }, [initialJobId]);
 
   async function runAnalyze() {
+    if (!selectedJob) {
+      onToast?.('Select a saved job first.');
+      return;
+    }
     setBusy(true);
     try {
-      const body: any = {
-        resume_id: selectedResume ? Number(selectedResume) : null,
-      };
-      if (selectedJob) {
-        body.job_id = Number(selectedJob);
-      } else {
-        body.job_title = customTitle || 'Target Role';
-        body.job_company = customCompany;
-        body.job_description = customDesc;
-      }
       const r = await fetch(`${API}/ats/analyze`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          resume_id: selectedResume ? Number(selectedResume) : null,
+          job_id: Number(selectedJob),
+        }),
       });
       const d = await r.json();
       if (!r.ok) throw Error(d.detail || 'Analysis failed');
@@ -81,6 +98,7 @@ export default function AtsOptimizer({
       if (editedAfter !== undefined) body.after = editedAfter;
       const r = await fetch(`${API}/ats/optimizations/${opt.id}/suggestions/${sugId}`, {
         method: 'PATCH',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
@@ -99,6 +117,7 @@ export default function AtsOptimizer({
     try {
       const r = await fetch(`${API}/ats/optimizations/${opt.id}/save-version`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
@@ -116,76 +135,93 @@ export default function AtsOptimizer({
   const unsupported = groups.unsupported || [];
 
   return (
-    <div className="space-y-4">
-      <section className="jp-card panel">
-        <div className="panel-heading !mb-3">
+    <div className="space-y-5">
+      <section className="rounded-2xl bg-[#252426] border border-[#E44747]/30 p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h2>Truthful ATS Keyword Optimizer</h2>
-            <p>
-              Improve relevance using ONLY verified resume evidence. Unsupported skills are NEVER inserted.
+            <div className="text-[10.5px] font-semibold uppercase tracking-[0.18em] text-[#F06B68] mb-1">
+              Saved-Job-Only ATS Optimization
+            </div>
+            <h2 className="font-display text-2xl font-bold text-[#F4F1ED]">Analyze Saved Job vs. Resume</h2>
+            <p className="text-xs text-[#B9B2AF] mt-1">
+              Only jobs in your <strong className="text-[#E6E0DC]">Saved Jobs</strong> list can be used as optimization sources. Unsupported skills are never inserted as factual claims.
             </p>
           </div>
-          <span className="status-badge success">
-            <ShieldCheck size={12} /> Zero-fabrication guard active
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#F06B68]/14 border border-[#F06B68]/35 px-3 py-1 text-[10px] font-semibold text-[#F4B0AE]">
+            <ShieldCheck size={12} /> ZERO-FABRICATION GUARD
           </span>
         </div>
 
-        <div className="form-grid">
-          <div>
-            <label className="text-[10px] font-semibold text-[#596579] block mb-1">Source Resume</label>
-            <select className="field" value={selectedResume} onChange={(e) => setSelectedResume(e.target.value)}>
-              <option value="">Default profile / resume</option>
-              {resumes.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name} ({r.category}){r.is_default ? ' — Default' : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-[10px] font-semibold text-[#596579] block mb-1">Select Stored Job (or leave blank to paste JD)</label>
-            <select className="field" value={selectedJob} onChange={(e) => setSelectedJob(e.target.value)}>
-              <option value="">— Paste custom job description below —</option>
-              {jobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.title} @ {j.company} ({j.job_category || 'technical'})
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {!selectedJob && (
-          <div className="mt-3 space-y-2">
-            <div className="form-grid">
-              <input className="field" placeholder="Target job title" value={customTitle} onChange={(e) => setCustomTitle(e.target.value)} />
-              <input className="field" placeholder="Company (optional)" value={customCompany} onChange={(e) => setCustomCompany(e.target.value)} />
+        {loading ? (
+          <div className="h-24 rounded-xl bg-[#19191B] animate-pulse" />
+        ) : savedJobs.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-[#E44747]/40 bg-[#19191B] p-7 text-center space-y-3">
+            <Heart className="mx-auto text-[#E44747]" size={26} />
+            <h3 className="text-sm font-bold text-[#F4F1ED]">No saved jobs available for ATS optimization</h3>
+            <p className="text-xs text-[#B9B2AF] max-w-md mx-auto">
+              Save an interesting role using the heart icon in Discover Jobs or Overview. Arbitrary unsaved jobs cannot be analyzed here.
+            </p>
+            <div className="flex justify-center gap-2">
+              <button type="button" onClick={() => onNavigate?.('Discover jobs')} className="jp-button primary">
+                <Compass size={14} /> Discover Jobs
+              </button>
+              <button type="button" onClick={() => onNavigate?.('Saved Jobs')} className="jp-button secondary">
+                Open Saved Jobs
+              </button>
             </div>
-            <textarea
-              className="field-area"
-              rows={5}
-              placeholder="Paste the full job description here…"
-              value={customDesc}
-              onChange={(e) => setCustomDesc(e.target.value)}
-            />
           </div>
-        )}
+        ) : (
+          <>
+            <div className="form-grid">
+              <div>
+                <label className="text-[10.5px] font-semibold uppercase tracking-wider text-[#B9B2AF] block mb-1.5">
+                  Source Saved Job ({savedJobs.length} eligible)
+                </label>
+                <select className="field" value={selectedJob} onChange={(e) => setSelectedJob(e.target.value)}>
+                  {savedJobs.map((j) => (
+                    <option key={j.job_id} value={j.job_id}>
+                      {j.job} @ {j.company}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-[10.5px] font-semibold uppercase tracking-wider text-[#B9B2AF] block mb-1.5">
+                  Target Resume
+                </label>
+                <select className="field" value={selectedResume} onChange={(e) => setSelectedResume(e.target.value)}>
+                  <option value="">Default profile / resume</option>
+                  {resumes.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.category}){r.is_default ? ' — Default' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
-        <button className="jp-button primary mt-3" disabled={busy || (!selectedJob && !customDesc.trim())} onClick={runAnalyze}>
-          <Sparkles size={14} /> {busy ? 'Analyzing…' : 'Analyze & Optimize Truthfully'}
-        </button>
+            <div className="flex flex-wrap gap-2.5">
+              <button type="button" className="jp-button primary !min-h-[40px] !px-6" disabled={busy || !selectedJob} onClick={runAnalyze}>
+                <Sparkles size={14} /> {busy ? 'Analyzing…' : 'Analyze & Optimize Truthfully'}
+              </button>
+              <button type="button" className="jp-button secondary !min-h-[40px]" onClick={() => onNavigate?.('Saved Jobs')}>
+                <Heart size={13} /> Manage Saved Jobs
+              </button>
+            </div>
+          </>
+        )}
       </section>
 
       {opt && (
         <>
-          <section className="jp-card panel">
-            <div className="panel-heading !mb-3">
+          <section className="jp-card panel space-y-5">
+            <div className="panel-heading !mb-0">
               <div>
                 <h2>{opt.job_title}{opt.job_company ? ` @ ${opt.job_company}` : ''}</h2>
                 <p>{opt.analysis?.disclaimer}</p>
               </div>
               <div className="flex flex-wrap gap-2">
-                <button className="jp-button primary" disabled={busy} onClick={saveVersion}>
+                <button type="button" className="jp-button primary" disabled={busy} onClick={saveVersion}>
                   <Save size={13} /> Save New Version
                 </button>
                 <a className="jp-button secondary" href={`${API}/ats/optimizations/${opt.id}/export.docx`}>
@@ -197,114 +233,116 @@ export default function AtsOptimizer({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 mb-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {[
-                ['Optimization estimate', `${opt.optimization_score}%`, 'Internal coverage score'],
-                ['Required coverage', `${opt.required_coverage}%`, 'Supported required keywords'],
-                ['Preferred coverage', `${opt.preferred_coverage}%`, 'Supported preferred keywords'],
+                ['Optimization Estimate', `${opt.optimization_score}%`, 'Internal coverage score'],
+                ['Required Coverage', `${opt.required_coverage}%`, 'Supported required keywords'],
+                ['Preferred Coverage', `${opt.preferred_coverage}%`, 'Supported preferred keywords'],
               ].map(([lbl, val, hint]) => (
-                <div key={lbl} className="stat-card !min-h-[82px] !p-3">
-                  <div className="stat-card-top">{lbl}</div>
-                  <div className="stat-value !text-xl !mt-1">{val}</div>
-                  <div className="stat-caption !mt-0.5">{hint}</div>
+                <div key={lbl} className="rounded-xl bg-[#19191B] border border-[#F4F1ED]/10 p-4">
+                  <div className="text-[10.5px] font-medium uppercase tracking-wider text-[#B9B2AF]">{lbl}</div>
+                  <div className="font-num text-3xl font-bold text-[#F4F1ED] mt-1">{val}</div>
+                  <div className="text-[11px] text-[#858083] mt-0.5">{hint}</div>
                 </div>
               ))}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[#d6eee2] bg-[#f4fbf7] p-3">
-                <div className="font-bold text-[#147653] mb-1.5 flex items-center gap-1">
-                  <CheckCircle2 size={13} /> Supported in Resume ({(groups.supported || []).length})
+              <div className="rounded-2xl border border-[#F06B68]/30 bg-[#F06B68]/10 p-4">
+                <div className="font-bold text-[#F4B0AE] mb-2 flex items-center gap-1.5">
+                  <CheckCircle2 size={14} /> Already Supported in Resume ({(groups.supported || []).length})
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {(groups.supported || []).map((k: any) => (
-                    <span key={k.keyword} className="job-tag !bg-white !text-[#147653] border border-[#cde8da]">✓ {k.keyword}</span>
+                    <span key={k.keyword} className="job-tag !border-[#F06B68]/35 !text-[#F4F1ED]">✓ {k.keyword}</span>
                   ))}
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[#dfd9fb] bg-[#f7f5ff] p-3">
-                <div className="font-bold text-[#5742c0] mb-1.5">
-                  Supported in Experience Body — Not Highlighted ({(groups.implicitly_supported || []).length})
+              <div className="rounded-2xl border border-[#E44747]/30 bg-[#E44747]/10 p-4">
+                <div className="font-bold text-[#F4B0AE] mb-2">
+                  Supported by Evidence — Missing in Resume ({(groups.implicitly_supported || []).length})
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {(groups.implicitly_supported || []).map((k: any) => (
-                    <span key={k.keyword} className="job-tag !bg-white !text-[#5742c0] border border-[#dfd9fb]">{k.keyword}</span>
+                    <span key={k.keyword} className="job-tag !border-[#E44747]/35 !text-[#F4F1ED]">{k.keyword}</span>
                   ))}
-                  {!(groups.implicitly_supported || []).length && <span className="text-[#778196]">None found</span>}
+                  {!(groups.implicitly_supported || []).length && <span className="text-[#B9B2AF]">None found</span>}
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[#f5dfc1] bg-[#fffaf2] p-3">
-                <div className="font-bold text-[#a65f0d] mb-1.5 flex items-center gap-1">
-                  <AlertTriangle size={13} /> Partial — Needs Your Confirmation ({(groups.partial || []).length})
+              <div className="rounded-2xl border border-[#E44747]/30 bg-[#E44747]/10 p-4">
+                <div className="font-bold text-[#F4B0AE] mb-2 flex items-center gap-1.5">
+                  <AlertTriangle size={14} /> Partially Supported — Confirm First ({(groups.partial || []).length})
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {(groups.partial || []).map((k: any) => (
-                    <span key={k.keyword} className="job-tag !bg-white !text-[#a65f0d] border border-[#f5dfc1]">{k.keyword}</span>
+                    <span key={k.keyword} className="job-tag !border-[#E44747]/35 !text-[#FEF3C7]">{k.keyword}</span>
                   ))}
-                  {!(groups.partial || []).length && <span className="text-[#778196]">None</span>}
+                  {!(groups.partial || []).length && <span className="text-[#B9B2AF]">None</span>}
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[#f2d5d8] bg-[#fff7f7] p-3">
-                <div className="font-bold text-[#b34750] mb-1.5">
-                  Skills to Learn — Not Added to Resume ({unsupported.length})
+              <div className="rounded-2xl border border-[#E44747]/30 bg-[#E44747]/10 p-4">
+                <div className="font-bold text-[#F06B68] mb-2">
+                  Unsupported — Never Added as Factual Claim ({unsupported.length})
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {unsupported.map((k: any) => (
-                    <span key={k.keyword} className="job-tag !bg-white !text-[#b34750] border border-[#f2d5d8]">✕ {k.keyword}</span>
+                    <span key={k.keyword} className="job-tag !border-[#E44747]/35 !text-[#FFE4E6]">✕ {k.keyword}</span>
                   ))}
-                  {!unsupported.length && <span className="text-[#778196]">None — full evidence coverage!</span>}
+                  {!unsupported.length && <span className="text-[#B9B2AF]">Full evidence coverage!</span>}
                 </div>
               </div>
             </div>
           </section>
 
           <section className="jp-card panel">
-            <h2 className="font-bold text-sm mb-3">Suggested Truthful Improvements ({(opt.suggestions || []).length})</h2>
+            <h2 className="font-display text-lg font-bold text-[#F4F1ED] mb-3">
+              Suggested Truthful Improvements ({(opt.suggestions || []).length})
+            </h2>
             <div className="space-y-3">
               {(opt.suggestions || []).map((s: any) => (
-                <div key={s.id} className="rounded-xl border border-[#e7eaf0] p-3.5 text-xs space-y-2">
+                <div key={s.id} className="rounded-2xl border border-[#F4F1ED]/10 bg-[#19191B] p-4 text-xs space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <span className="font-bold text-[#172033]">{s.title}</span>
-                      <span className="ml-2 job-tag">{s.section}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-[#F4F1ED]">{s.title}</span>
+                      <span className="job-tag">{s.section}</span>
                     </div>
                     <StatusBadge status={s.status} />
                   </div>
-                  <p className="text-[11px] text-[#596579]">{s.reason}</p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    <div className="rounded-lg bg-[#f8f9fb] p-2.5 border border-[#edf0f4]">
-                      <div className="text-[10px] font-bold uppercase text-[#8b94a4] mb-1">Before</div>
-                      <div className="text-[11px] text-[#596579]">{s.before}</div>
+                  <p className="text-[11.5px] text-[#B9B2AF]">{s.reason}</p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <div className="rounded-xl bg-[#111112] p-3 border border-[#F4F1ED]/10">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#858083] mb-1">Before</div>
+                      <div className="text-[11.5px] text-[#B9B2AF]">{s.before}</div>
                     </div>
-                    <div className="rounded-lg bg-[#f4fbf7] p-2.5 border border-[#d6eee2]">
-                      <div className="text-[10px] font-bold uppercase text-[#147653] mb-1">Suggested (Editable)</div>
+                    <div className="rounded-xl bg-[#E44747]/10 p-3 border border-[#E44747]/30">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#F4B0AE] mb-1">Suggested (Editable)</div>
                       <textarea
-                        className="w-full bg-transparent text-[11px] text-[#172033] outline-none resize-y"
+                        className="w-full bg-transparent text-[11.5px] text-[#F4F1ED] outline-none resize-y"
                         rows={2}
                         defaultValue={s.after}
                         onBlur={(e) => {
                           if (e.target.value !== s.after) {
-                            decideSuggestion(s.id, s.status === 'pending' ? 'pending' as any : s.status, e.target.value);
+                            decideSuggestion(s.id, s.status === 'pending' ? ('pending' as any) : s.status, e.target.value);
                           }
                         }}
                       />
                     </div>
                   </div>
                   <div className="flex gap-2">
-                    <button onClick={() => decideSuggestion(s.id, 'accepted')} className="jp-button primary !min-h-[27px] !px-2.5">
+                    <button type="button" onClick={() => decideSuggestion(s.id, 'accepted')} className="jp-button primary !min-h-[30px] !px-3.5">
                       <Check size={12} /> Accept
                     </button>
-                    <button onClick={() => decideSuggestion(s.id, 'rejected')} className="jp-button secondary !min-h-[27px] !px-2.5">
+                    <button type="button" onClick={() => decideSuggestion(s.id, 'rejected')} className="jp-button secondary !min-h-[30px] !px-3.5">
                       <X size={12} /> Reject
                     </button>
                   </div>
                 </div>
               ))}
               {!(opt.suggestions || []).length && (
-                <p className="text-xs text-[#778196]">No suggestions needed — all supported keywords are already highlighted.</p>
+                <p className="text-xs text-[#B9B2AF]">No suggestions needed — all supported keywords are already highlighted.</p>
               )}
             </div>
           </section>

@@ -21,8 +21,7 @@ NON_TECHNICAL_TITLE_SIGNALS = [
     "account executive", "account manager", "operations", "management trainee",
     "project coordinator", "program coordinator", "product analyst",
     "human resources", "hr ", "hrbp", "people ops", "people partner",
-    "talent acquisition", "recruiter", "recruiting", "customer success",
-    "client relationship", "customer support", "marketing", "digital marketing",
+    "customer success", "customer experience", "client relationship", "customer support", "marketing", "digital marketing",
     "content", "social media", "seo", "communications", "public relations",
     "process associate", "research associate", "finance", "accounting",
     "legal", "counsel", "compliance", "policy", "executive assistant",
@@ -78,9 +77,9 @@ def classify_job(title: str, description: str = "") -> str:
     tech_score = t_tech * 3.0
     nontech_score = t_nontech * 3.0
 
-    # Special case: "Technical Recruiter" is non-technical (recruiting role)
-    if "recruiter" in t or "talent acquisition" in t or "hr " in t:
-        nontech_score += 4.0
+    # Special case: "Technical Recruiter" / "Customer Experience" are non-technical
+    if "recruiter" in t or "talent acquisition" in t or "hr " in t or "customer experience" in t or "people ops" in t or "people partner" in t:
+        nontech_score += 4.5
 
     # Special case: "Product Analyst" / "Business Analyst" lean non-technical unless heavily coding-focused
     if "business analyst" in t or "operations analyst" in t or "product analyst" in t:
